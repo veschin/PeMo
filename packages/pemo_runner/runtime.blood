@@ -1,5 +1,34 @@
 namespace pemo_runner
 
+pub const DEFAULT_RUNNER_HTTP_TIMEOUT_MS: u64 = 180_000
+pub const MIN_RUNNER_HTTP_TIMEOUT_MS: u64 = 5_000
+pub const MAX_RUNNER_HTTP_TIMEOUT_MS: u64 = 600_000
+
+/// Parses and validates `PEMO_HTTP_TIMEOUT_MS` for `pemo-runner` (`[5000, 600000]`, default `180000`; FR-PG-01).
+pub fn parse_runner_timeout_ms(raw: str) -> u64 fails { pemo_core.PemoError } {
+    let t = raw.trim()
+    if t.is_empty() { return DEFAULT_RUNNER_HTTP_TIMEOUT_MS }
+    let ms = try { std.num.parse_u64(t)? } catch {
+        std.Malformed {} => fail pemo_core.PemoError.make(400, "invalid_timeout_config", "PEMO_HTTP_TIMEOUT_MS must be an integer in [5000, 600000]")
+        std.Overflow {} => fail pemo_core.PemoError.make(400, "invalid_timeout_config", "PEMO_HTTP_TIMEOUT_MS overflow")
+    }
+    if ms < MIN_RUNNER_HTTP_TIMEOUT_MS || ms > MAX_RUNNER_HTTP_TIMEOUT_MS {
+        fail pemo_core.PemoError.make(400, "invalid_timeout_config", "PEMO_HTTP_TIMEOUT_MS ($ms) outside allowed range [5000, 600000]")
+    }
+    ms
+}
+
+pub fn make_runner_http_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let eff = if timeout_ms < MIN_RUNNER_HTTP_TIMEOUT_MS { DEFAULT_RUNNER_HTTP_TIMEOUT_MS } else { timeout_ms }
+    let conn_ms = if eff < 15_000 { eff } else { 15_000u64 }
+    http.ClientTimeout {
+        connect_ms: conn_ms
+        headers_ms: eff
+        total_ms: eff
+        idle_ms: eff
+    }
+}
+
 /// Runner HTTP runtime config: holds ONLY job_id, job_token, and internal service URLs.
 /// ZERO database URLs, ZERO external GitLab/LLM tokens, ZERO internal signing secret (FR-R-10, NFR-05).
 @derive(Eq, Show)
@@ -10,6 +39,7 @@ pub struct RunnerHttpConfig {
     pub orchestrator_url: str
     pub connector_gitlab_url: str
     pub connector_llm_url: str
+    pub llm_stream: bool = true
 }
 
 /// Abstract HTTP transport for runner calls (wired to `http.ClientFetch` in production,
@@ -18,24 +48,42 @@ pub service ServiceHttp {
     fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError }
 }
 
+priv fn execute_service_http_json(
+    timeout_ms: u64,
+    base_url: str,
+    method: http.Method,
+    path: str,
+    bearer_token: str,
+    idem_key: str,
+    body: str,
+) -> (u16, str) needs { http.Client } fails { pemo_core.PemoError } {
+    let req = http.ClientRequest.new(method, "$base_url$path").with_timeout(make_runner_http_timeout(timeout_ms))
+    let req = if !bearer_token.is_empty() {
+        try { req.with_header("Authorization", "Bearer $bearer_token")? } catch {
+            _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid Authorization header")
+        }
+    } else { req }
+    let req = if !idem_key.is_empty() {
+        try { req.with_header("X-Idempotency-Key", idem_key)? } catch {
+            _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid X-Idempotency-Key header")
+        }
+    } else { req }
+    let req = if !body.is_empty() { req.with_json_body(body) } else { req }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail pemo_core.PemoError.make(503, "service_unreachable", "HTTP call to $base_url$path failed: $e", true, 1000)
+    }
+    (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+}
+
 pub layer ServiceHttp.Live: ServiceHttp needs { http.Client } {
     fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
-        let req = http.ClientRequest.new(method, "$base_url$path")
-        let req = if !bearer_token.is_empty() {
-            try { req.with_header("Authorization", "Bearer $bearer_token")? } catch {
-                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid Authorization header")
-            }
-        } else { req }
-        let req = if !idem_key.is_empty() {
-            try { req.with_header("X-Idempotency-Key", idem_key)? } catch {
-                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid X-Idempotency-Key header")
-            }
-        } else { req }
-        let req = if !body.is_empty() { req.with_json_body(body) } else { req }
-        let resp = try { http.Client.execute(req)? } catch {
-            e => fail pemo_core.PemoError.make(503, "service_unreachable", "HTTP call to $base_url$path failed: $e", true, 1000)
-        }
-        (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+        execute_service_http_json(DEFAULT_RUNNER_HTTP_TIMEOUT_MS, base_url, method, path, bearer_token, idem_key, body)?
+    }
+}
+
+pub layer ServiceHttp.LiveWithTimeout(timeout_ms: u64): ServiceHttp needs { http.Client } {
+    fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        execute_service_http_json(timeout_ms, base_url, method, path, bearer_token, idem_key, body)?
     }
 }
 
@@ -166,12 +214,15 @@ struct WireOpLlm {
     budget: pemo_core.Budget
     used_tokens: u64
     used_cost: f64
+    stream: bool = true
 }
 
 @derive(std.Json, Eq, Show)
 struct WireLlmResp {
     content: str
     reasoning_content: str
+    prompt_tokens: u64 = 0
+    completion_tokens: u64 = 0
     total_tokens: u64
     cost_usd: f64
 }
@@ -181,6 +232,7 @@ struct WireCreateJob {
     recipe: str
     target: pemo_core.TargetSpec
     input_version: str
+    image: str
     auto_merge: bool
 }
 
@@ -327,6 +379,7 @@ pub layer HttpLlm(cfg: RunnerHttpConfig): pemo_runner_sdk.LlmSvc needs { Service
             budget: ctx.budget
             used_tokens: ctx.usage.tokens
             used_cost: ctx.usage.cost_usd
+            stream: cfg.llm_stream
         })
         let (st, body) = ServiceHttp.call_json(cfg.connector_llm_url, .Post, "/v1/op/chat_completions", cfg.job_token, "", req_body)?
         if st != 200 { fail decode_pemo_error(st, body) }
@@ -336,6 +389,8 @@ pub layer HttpLlm(cfg: RunnerHttpConfig): pemo_runner_sdk.LlmSvc needs { Service
         pemo_runner_sdk.LlmCompletion {
             content: res.content
             reasoning_content: res.reasoning_content
+            prompt_tokens: res.prompt_tokens
+            completion_tokens: res.completion_tokens
             total_tokens: res.total_tokens
             cost_usd: res.cost_usd
         }
@@ -404,6 +459,10 @@ pub fn run_llm_docs_job_http(
     if cl_st != 200 { fail decode_pemo_error(cl_st, cl_body) }
 
     let pi_cmd = (std.sys.Env.var("PEMO_PI_CMD") ?? "").trim()
+    let env_src = (std.sys.Env.var("PEMO_SOURCE_PATHS") ?? "").trim()
+    let env_out = (std.sys.Env.var("PEMO_OUTPUT_PATHS") ?? "").trim()
+    let fallback_src = if env_src.is_empty() { pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS } else { env_src }
+    let fallback_out = if env_out.is_empty() { pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS } else { env_out }
     try {
         if !pi_cmd.is_empty() {
             provide {
@@ -412,7 +471,7 @@ pub fn run_llm_docs_job_http(
                 PiRpcLlm(cfg, pi_cmd),
                 WorkspaceVerify,
             } {
-                pemo_recipe_llm_docs.execute(pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, since_version)?
+                pemo_recipe_llm_docs.execute(fallback_src, fallback_out, since_version)?
             }
         } else {
             provide {
@@ -421,7 +480,7 @@ pub fn run_llm_docs_job_http(
                 HttpLlm(cfg),
                 WorkspaceVerify,
             } {
-                pemo_recipe_llm_docs.execute(pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, since_version)?
+                pemo_recipe_llm_docs.execute(fallback_src, fallback_out, since_version)?
             }
         }
     } catch {
@@ -457,19 +516,25 @@ pub fn trigger_llm_docs_http(
     }
     let sv_req = std.json.encode(WireOpSourceVersion {
         project_id: target.project_id
-        r#ref: "main"
-        paths: pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS
-        exclude: pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS
+        r#ref: pemo_core.effective_branch(target)
+        paths: pemo_core.effective_source_paths(target, pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS)
+        exclude: pemo_core.effective_output_paths(target, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS)
     })
     let (sv_st, sv_body) = ServiceHttp.call_json(connector_gitlab_url, .Post, "/v1/op/get_source_version", control_token, "", sv_req)?
     if sv_st != 200 { fail decode_pemo_error(sv_st, sv_body) }
     let sv = try { std.json.decode<pemo_core.SourceVersionResponse>(sv_body)? } catch {
         std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid source_version JSON")
     }
+    let img = if recipe.starts_with("llm-docs-") {
+        pemo_core.language_runner_image(recipe[9..recipe.len()].clone())?
+    } else {
+        "pemo/runner-llm-docs:dev"
+    }
     let job_req = std.json.encode(WireCreateJob {
         recipe: recipe.clone()
         target: target.clone()
         input_version: sv.source_version
+        image: img
         auto_merge
     })
     let (j_st, j_body) = ServiceHttp.call_json(orchestrator_url, .Post, "/v1/jobs", control_token, "", job_req)?

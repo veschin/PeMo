@@ -73,3 +73,144 @@ test "bad path + happy path: optional Pi RPC subprocess (FR-R-11) and runner OTL
         assert captured.contains("job-pi-test")
     }
 }
+
+layer MockLlmStreamCapture(captured_req: std.sync.Shared<std.sync.Mutex<str>>): ServiceHttp {
+    fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let _ = base_url
+        let _ = method
+        let _ = bearer_token
+        let _ = idem_key
+        if path.ends_with("/context") {
+            return (200, r#"{"job_id":"job-1","recipe":"llm-docs","target":{"key":"k","project_id":101,"service":"s","language":"java"},"input_version":"v1","auto_merge":false,"status":"running","attempt":1,"budget":{"max_turns":4,"max_tokens":40000,"max_cost_usd":1.0,"deadline_sec":600},"usage":{"turns":0,"tokens":0,"cost_usd":0.0},"trace_id":"t1","steps":[]}"#)
+        }
+        std.sync.Shared.with_mutex(captured_req, { mut s => s = body.clone() })
+        (200, r#"{"content":"ok","reasoning_content":"r","prompt_tokens":8706,"completion_tokens":15298,"total_tokens":24004,"cost_usd":0.019178}"#)
+    }
+}
+
+test "bad path + happy path: Wave P7 T37 runner timeout bounds, default stream=true, and split prompt/completion tokens (FR-PG-01, FR-PG-02)" {
+    // Bad paths: out-of-range or non-numeric timeout fails 400.
+    assert (try { parse_runner_timeout_ms("100")? }).is_err()
+    assert (try { parse_runner_timeout_ms("700000")? }).is_err()
+    assert (try { parse_runner_timeout_ms("abc")? }).is_err()
+
+    // Happy paths: default 180s timeout; HttpLlm sends stream=true by default and decodes prompt/completion tokens.
+    assert parse_runner_timeout_ms("")? == 180_000
+    let tm = make_runner_http_timeout(180_000)
+    assert tm.headers_ms == 180_000 && tm.idle_ms == 180_000 && tm.total_ms == 180_000
+
+    let cap: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move cap)
+    let cfg = RunnerHttpConfig {
+        job_id: "job-1"
+        job_token: "tok"
+        runner_id: "r1"
+        orchestrator_url: "http://orch"
+        connector_gitlab_url: "http://gl"
+        connector_llm_url: "http://llm"
+    }
+    assert cfg.llm_stream
+    let comp = provide { MockLlmStreamCapture(cap), HttpLlm(cfg) } {
+        pemo_runner_sdk.LlmSvc.chat("sys", "usr", "low")?
+    }
+    let req_body = std.sync.Shared.with_mutex(cap, { s => s.clone() })
+    assert req_body.contains("\"stream\":true")
+    assert comp.prompt_tokens == 8706
+    assert comp.completion_tokens == 15298
+    assert comp.total_tokens == 24004
+}
+
+test "bad path + happy path: Wave P7 T40 custom verify_cmd classification, JaCoCo parsing, and workspace isolation (FR-PG-06)" {
+    provide { std.sys.Host } {
+        let patch = pemo_core.DocsPatch {
+            files: [pemo_core.DocsPatchFile {
+                path: "app/src/test/java/com/example/DemoTest.java"
+                content: "package com.example;\nclass DemoTest {}\n"
+            }]
+            summary: "gradle verify test"
+        }
+
+        // Bad path 1: shell injection in verify_cmd rejected before execution.
+        let unsafe_res = try {
+            provide { WorkspaceTestVerify } {
+                pemo_runner_sdk.verify_unit_tests_plan("java", "app/src/test/java/", patch.clone(), [], [], "python3 -c pass; id")?
+            }
+        }
+        assert unsafe_res.is_err()
+
+        // Bad path 2: compile failure script classified as java_compile_failed.
+        let td = std.r#test.TempDir.with_prefix("pemo-vcmd-test-")?
+        defer { try { std.r#test.TempDir.close(move td)? } catch { e => std.sys.Stdio.eprintln("vcmd cleanup: $e") } }
+
+        let fail_compile = td.join("fail_compile.py")?
+        std.sys.write_text(fail_compile.clone(), "import sys\nprint('> Task :app:compileTestJava FAILED\\nDemoTest.java:2: error: bad symbol', file=sys.stderr)\nsys.exit(1)\n")?
+        let r_comp = try {
+            provide { WorkspaceTestVerify } {
+                pemo_runner_sdk.verify_unit_tests_plan("java", "app/src/test/java/", patch.clone(), [], [], "python3 $fail_compile")?
+            }
+        }
+        match r_comp {
+            .Err(e) => {
+                assert e.code == "java_compile_failed"
+                assert e.message.contains("bad symbol")
+            }
+            .Ok(_) => assert false
+        }
+
+        // Bad path 3: checkstyleMain failure script classified as checkstyle_failed.
+        let fail_cs = td.join("fail_cs.py")?
+        std.sys.write_text(fail_cs.clone(), "import sys\nprint('> Task :app:checkstyleMain FAILED\\nCheckstyle rule violations were found.', file=sys.stderr)\nsys.exit(1)\n")?
+        let r_cs = try {
+            provide { WorkspaceTestVerify } {
+                pemo_runner_sdk.verify_unit_tests_plan("java", "app/src/test/java/", patch.clone(), [], [], "python3 $fail_cs")?
+            }
+        }
+        match r_cs {
+            .Err(e) => assert e.code == "checkstyle_failed"
+            .Ok(_) => assert false
+        }
+
+        // Happy path: verify_cmd checks materialized candidate test file and writes valid jacoco.xml -> passes & seals VerifiedTestPlan!
+        let pass_cmd = td.join("pass_gradle.py")?
+        std.sys.write_text(
+            pass_cmd.clone(),
+            "import pathlib, sys\np = pathlib.Path('app/src/test/java/com/example/DemoTest.java')\nassert p.is_file(), 'missing test file'\nrep = pathlib.Path('app/build/reports')\nrep.mkdir(parents=True, exist_ok=True)\n(rep / 'jacoco.xml').write_text('<report name=\"app\"><counter type=\"LINE\" missed=\"1\" covered=\"9\"/><counter type=\"BRANCH\" missed=\"0\" covered=\"4\"/></report>')\n",
+        )?
+        let verified = provide { WorkspaceTestVerify } {
+            pemo_runner_sdk.verify_unit_tests_plan("java", "app/src/test/java/", patch, [], [], "python3 $pass_cmd")?
+        }
+        assert !verified.proof().is_empty()
+        assert verified.actions.len() == 1
+
+        // Bad path 4: Overlay workspace restoration removes newly created file AND restores pre-existing file verbatim after failure!
+        let ov_dir = std.r#test.TempDir.with_prefix("pemo-overlay-test-")?
+        defer { try { std.r#test.TempDir.close(move ov_dir)? } catch { e => std.sys.Stdio.eprintln("overlay cleanup: $e") } }
+        let exist_dir = ov_dir.join("app/src/test/java/com/example")?
+        std.sys.Fs.make_dir_all(exist_dir)?
+        let exist_file = ov_dir.join("app/src/test/java/com/example/ExistingTest.java")?
+        std.sys.write_text(exist_file.clone(), "// ORIGINAL CONTENT\n")?
+        let new_file = ov_dir.join("app/src/test/java/com/example/NewBrokenTest.java")?
+        let ov_patch = pemo_core.DocsPatch {
+            files: [
+                pemo_core.DocsPatchFile { path: "app/src/test/java/com/example/ExistingTest.java", content: "// OVERWRITTEN\n" }
+                pemo_core.DocsPatchFile { path: "app/src/test/java/com/example/NewBrokenTest.java", content: "// NEW BROKEN\n" }
+            ]
+            summary: "overlay test"
+        }
+        let ov_res = try {
+            run_configured_verify_in_dir(
+                ov_dir.path(),
+                true,
+                "python3 $fail_compile",
+                "python3",
+                [fail_compile],
+                15_000_000_000,
+                ov_patch,
+                [],
+            )?
+        }
+        assert ov_res.is_err()
+        assert std.sys.Fs.read_text(exist_file)? == "// ORIGINAL CONTENT\n"
+        assert !std.sys.Fs.exists(new_file)?
+    }
+}

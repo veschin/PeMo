@@ -107,13 +107,274 @@ priv fn write_workspace_file(td: std.r#test.TempDir, rel_path: str, content: str
     }
 }
 
-/// Real workspace unit-test verifier (Tasks 21 & 35, docs/contracts/unit-tests.md):
-/// 1. Python: runs real `pytest` / `python3 -m pytest` on pristine `src/app.py` (must pass),
-///    then replaces `src/app.py` with a deliberately broken `total` returning `0` and asserts failure.
-/// 2. Java: compiles with real `javac` and runs `java` on pristine `Payments.java` (must pass),
-///    then replaces `Payments.java` with broken `return 0;` and asserts failure (`tests_not_effective`).
+priv fn split_verify_argv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in raw.trim().split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn infer_java_class_fqn(rel_path: str, content: str) -> str {
+    let pkg = ""
+    for line in content.split("\n") {
+        let t = line.trim()
+        if t.starts_with("package ") && t.ends_with(";") {
+            pkg = t[8..(t.len() - 1)].trim()
+            break
+        }
+    }
+    let segs = rel_path.split("/")
+    let fname = if segs.is_empty() { rel_path.clone() } else { segs[segs.len() - 1].clone() }
+    let cls = if fname.ends_with(".java") { fname[0..(fname.len() - 5)].clone() } else { fname }
+    if pkg.is_empty() { cls } else { "$pkg.$cls" }
+}
+
+priv fn join_dir_rel(base_dir: str, rel: str) -> str {
+    if base_dir.ends_with("/") { "$base_dir$rel" } else { "$base_dir/$rel" }
+}
+
+priv fn find_first_existing_file(base_dir: str, candidates: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for rel in candidates {
+        let trimmed = rel.trim()
+        if trimmed.is_empty() { continue }
+        let full = if trimmed.starts_with("/") { trimmed } else { join_dir_rel(base_dir, trimmed) }
+        let exists = try { std.sys.Fs.exists(full.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists { return .Some(full) }
+    }
+    .None
+}
+
+priv fn make_safe_verify_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    let keys: [str; 6] = ["PATH", "HOME", "TMPDIR", "JAVA_HOME", "GRADLE_USER_HOME", "GRADLE_OPTS"]
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            if !v.trim().is_empty() { env.push("$k=$v") }
+        }
+    }
+    env
+}
+
+priv fn run_configured_verify_in_dir(
+    work_dir: str,
+    use_overlay: bool,
+    verify_cmd: str,
+    prog: str,
+    args: Vec<str>,
+    timeout_ns: u64,
+    patch: pemo_core.DocsPatch,
+    repo_files: Vec<pemo_core.DeltaFile>,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pemo_core.PemoError } {
+    // Track backups for overlay restoration so failed runs leave PEMO_WORKSPACE_DIR completely clean!
+    let backups: Vec<(str, Option<str>)> = []
+    defer {
+        if use_overlay {
+            let i = backups.len()
+            while i > 0 {
+                i -= 1
+                let (fpath, prev_opt) = backups[i]
+                match prev_opt {
+                    .Some(old_txt) => {
+                        try { std.sys.write_text(fpath.clone(), old_txt)? } catch {
+                            e => std.sys.Stdio.eprintln("pemo-runner: overlay restore failed for $fpath: $e")
+                        }
+                    }
+                    .None => {
+                        try { std.sys.Fs.remove(fpath.clone())? } catch {
+                            e => std.sys.Stdio.eprintln("pemo-runner: overlay cleanup failed for $fpath: $e")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check optional baseline jacoco.xml before applying candidate tests.
+    let jacoco_env = (std.sys.Env.var("PEMO_JACOCO_XML_PATH") ?? "").trim()
+    let jacoco_candidates: Vec<str> = [
+        jacoco_env.clone()
+        "app/build/reports/jacoco.xml"
+        "build/reports/jacoco.xml"
+        "app/build/reports/jacoco/test/jacocoTestReport.xml"
+        "build/reports/jacoco/test/jacocoTestReport.xml"
+    ]
+    let baseline_cov: Option<pemo_core.JacocoSummary> = if use_overlay {
+        match find_first_existing_file(work_dir, jacoco_candidates.clone()) {
+            .Some(jp) => {
+                let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(jp)?) } catch { _ => .None }
+                match raw_opt {
+                    .Some(raw_xml) => try { .Some(pemo_core.parse_jacoco_xml(raw_xml)?) } catch { _ => .None }
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+    } else { .None }
+
+    if !use_overlay {
+        for rf in repo_files {
+            let dst = join_dir_rel(work_dir, rf.path)
+            try {
+                let par = try { std.path.parent(dst.clone())? } catch { std.NotFound {} => work_dir.clone() }
+                std.sys.Fs.make_dir_all(par)?
+                std.sys.write_text(dst, rf.content)?
+            } catch {
+                _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to materialize repo file: ${rf.path}")
+            }
+        }
+    }
+
+    let patch_paths: Vec<str> = []
+    for pf in patch.files {
+        patch_paths.push(pf.path.clone())
+        let dst = join_dir_rel(work_dir, pf.path)
+        if use_overlay {
+            let exists = try { std.sys.Fs.exists(dst.clone())? } catch {
+                std.sys.IoError { kind, .. } => fail pemo_core.PemoError.make(500, "workspace_error", "failed to stat overlay path ${pf.path}: $kind")
+            }
+            let prev: Option<str> = if exists {
+                try { .Some(std.sys.Fs.read_text(dst.clone())?) } catch {
+                    std.sys.IoError { kind, .. } => fail pemo_core.PemoError.make(500, "workspace_error", "failed to backup existing overlay file ${pf.path}: $kind")
+                    std.Malformed {} => fail pemo_core.PemoError.make(500, "workspace_error", "existing overlay file ${pf.path} is not valid UTF-8")
+                }
+            } else { .None }
+            backups.push((dst.clone(), prev))
+        }
+        try {
+            let par = try { std.path.parent(dst.clone())? } catch { std.NotFound {} => work_dir.clone() }
+            std.sys.Fs.make_dir_all(par)?
+            std.sys.write_text(dst, pf.content)?
+        } catch {
+            _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to write candidate file: ${pf.path}")
+        }
+    }
+
+    let eff_prog = if prog.starts_with("./") {
+        join_dir_rel(work_dir, prog[2..prog.len()].clone())
+    } else {
+        prog.clone()
+    }
+    let cmd = std.sys.Command {
+        args: args.clone()
+        cwd: work_dir.clone()
+        env: .Some(make_safe_verify_env())
+        timeout_ns
+        ..std.sys.command(eff_prog)
+    }
+    let _ = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output, .. } => {
+            let combined = "${output.stdout}\n${output.stderr}"
+            let (code, diag) = pemo_core.classify_gradle_failure(combined)
+            fail pemo_core.PemoError.make(422, code, diag)
+        }
+        std.sys.IoError { kind, .. } => fail pemo_core.PemoError.make(500, "verify_cmd_exec_error", "failed to execute verify_cmd ($verify_cmd): $kind")
+    }
+
+    // Optional strict checkstyleTest XML gate (`PEMO_STRICT_CHECKSTYLE_TEST=1`).
+    if (std.sys.Env.var("PEMO_STRICT_CHECKSTYLE_TEST") ?? "0") == "1" {
+        let cs_candidates: Vec<str> = [
+            (std.sys.Env.var("PEMO_CHECKSTYLE_TEST_XML") ?? "").trim()
+            "app/build/reports/checkstyle/test.xml"
+            "build/reports/checkstyle/test.xml"
+        ]
+        if find_first_existing_file(work_dir, cs_candidates) is .Some(cs_path) {
+            let cs_xml = try { std.sys.Fs.read_text(cs_path)? } catch {
+                _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to read checkstyle test XML")
+            }
+            let (err_cnt, cs_diag) = pemo_core.count_checkstyle_xml_errors(cs_xml, patch_paths)
+            if err_cnt > 0 {
+                fail pemo_core.PemoError.make(422, "checkstyle_test_failed", "checkstyleTest reported $err_cnt violation(s):\n$cs_diag")
+            }
+        }
+    }
+
+    // Parse JaCoCo XML report when present and enforce optional minimum coverage / coverage gain thresholds.
+    let min_cov_raw = (std.sys.Env.var("PEMO_MIN_LINE_COVERAGE_PCT") ?? "").trim()
+    let min_cov_pct = if min_cov_raw.is_empty() { 0.0 } else {
+        try { std.num.parse_f64(min_cov_raw)? } catch { std.Malformed {} => 0.0 }
+    }
+    let req_gain = (std.sys.Env.var("PEMO_REQUIRE_COVERAGE_GAIN") ?? "0") == "1"
+    if find_first_existing_file(work_dir, jacoco_candidates) is .Some(jp) {
+        let raw_xml = try { std.sys.Fs.read_text(jp)? } catch {
+            _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to read jacoco.xml")
+        }
+        let after_cov = pemo_core.parse_jacoco_xml(raw_xml)?
+        if min_cov_pct > 0.0 && after_cov.line_pct() < min_cov_pct {
+            fail pemo_core.PemoError.make(422, "coverage_below_threshold", "JaCoCo line coverage ${after_cov.line_pct()}% is below required $min_cov_pct%")
+        }
+        if req_gain {
+            if baseline_cov is .Some(base) {
+                if after_cov.line_covered <= base.line_covered && after_cov.branch_covered <= base.branch_covered {
+                    fail pemo_core.PemoError.make(422, "tests_not_effective", "generated tests did not increase JaCoCo line or branch coverage")
+                }
+            }
+        }
+    } else if min_cov_pct > 0.0 {
+        fail pemo_core.PemoError.make(422, "jacoco_report_missing", "PEMO_MIN_LINE_COVERAGE_PCT=$min_cov_pct set but jacoco.xml was not produced")
+    }
+}
+
+priv fn run_configured_verify_cmd(
+    verify_cmd: str,
+    patch: pemo_core.DocsPatch,
+    repo_files: Vec<pemo_core.DeltaFile>,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pemo_core.PemoError } {
+    pemo_core.validate_verify_cmd(verify_cmd)?
+    let argv = split_verify_argv(verify_cmd)
+    if argv.is_empty() {
+        fail pemo_core.PemoError.make(400, "unsafe_verify_cmd", "verify_cmd is empty")
+    }
+    let prog = argv[0].clone()
+    let args: Vec<str> = []
+    for i in 1..argv.len() { args.push(argv[i].clone()) }
+
+    let timeout_sec = try {
+        std.num.parse_u64((std.sys.Env.var("PEMO_VERIFY_TIMEOUT_SEC") ?? "180").trim())?
+    } catch {
+        std.Malformed {} => 180u64
+        std.Overflow {} => 180u64
+    }
+    let timeout_ns = (if timeout_sec < 10 { 10u64 } else { timeout_sec }) * 1_000_000_000u64
+
+    let ws_override = (std.sys.Env.var("PEMO_WORKSPACE_DIR") ?? "").trim()
+    if !ws_override.is_empty() {
+        let ok_dir = try { std.sys.Fs.exists(ws_override.clone())? } catch { std.sys.IoError { .. } => false }
+        if !ok_dir {
+            fail pemo_core.PemoError.make(500, "workspace_error", "PEMO_WORKSPACE_DIR does not exist: $ws_override")
+        }
+        return run_configured_verify_in_dir(ws_override, true, verify_cmd, prog, args, timeout_ns, patch, repo_files)?
+    }
+
+    let td = try { std.r#test.TempDir.with_prefix("pemo-ut-cmd-")? } catch {
+        _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to create temp verify workspace")
+    }
+    defer {
+        try { std.r#test.TempDir.close(move td)? } catch {
+            e => std.sys.Stdio.eprintln("pemo-runner: temp verify workspace cleanup failed: $e")
+        }
+    }
+    run_configured_verify_in_dir(td.path(), false, verify_cmd, prog, args, timeout_ns, patch, repo_files)?
+}
+
+/// Real workspace unit-test verifier (Tasks 21, 35 & Wave P7 Task 40, docs/contracts/unit-tests.md):
+/// 1. Custom `verify_cmd` (e.g. `./gradlew checkstyleMain test jacocoTestReport --no-daemon`):
+///    runs directly via argv (no shell), classifies compile/Checkstyle/test errors, parses jacoco.xml, restores overlay.
+/// 2. Standalone Java (`verify_cmd == ""`): discovers `.java` sources & test main class dynamically (no hardcoded Payments.java),
+///    runs `javac` + `java` on pristine code and runs broken-mutant check when applicable.
+/// 3. Python (`verify_cmd == ""`): runs `pytest` / `python3 -m pytest` on pristine + broken copy.
 pub layer WorkspaceTestVerify: pemo_runner_sdk.TestVerifySvc needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    fn verify_tests_and_mutation(language: str, patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError } {
+    fn verify_tests_and_mutation(language: str, verify_cmd: str, patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError } {
+        let eff_cmd = if !verify_cmd.trim().is_empty() {
+            verify_cmd.trim()
+        } else {
+            (std.sys.Env.var("PEMO_VERIFY_CMD") ?? "").trim()
+        }
+        if !eff_cmd.is_empty() {
+            return run_configured_verify_cmd(eff_cmd, patch, repo_files)?
+        }
+
         let td = try { std.r#test.TempDir.with_prefix("pemo-ut-")? } catch {
             _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to create temp test workspace")
         }
@@ -139,37 +400,72 @@ pub layer WorkspaceTestVerify: pemo_runner_sdk.TestVerifySvc needs { std.sys.Env
             try { std.sys.Fs.make_dir_all(out_dir)? } catch {
                 _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to create build_classes")
             }
-            let compile_args: Vec<str> = ["-d", "build_classes", "src/main/java/com/demo/Payments.java"]
-            for pf in patch.files { compile_args.push(pf.path.clone()) }
+            let compile_args: Vec<str> = ["-d", "build_classes"]
+            let mutant_target_path = ""
+            let mutant_pkg = ""
+            let mutant_cls = ""
+            for rf in repo_files {
+                if rf.path.ends_with(".java") {
+                    compile_args.push(rf.path.clone())
+                    if mutant_target_path.is_empty() && rf.content.contains("public static int total(int[]") {
+                        mutant_target_path = rf.path.clone()
+                        let fqn = infer_java_class_fqn(rf.path, rf.content)
+                        let parts = fqn.split(".")
+                        if parts.len() >= 2 {
+                            mutant_cls = parts[parts.len() - 1].clone()
+                            let pkgs: Vec<str> = []
+                            for i in 0..(parts.len() - 1) { pkgs.push(parts[i].clone()) }
+                            mutant_pkg = std.text.join(pkgs, ".")
+                        } else {
+                            mutant_cls = fqn
+                        }
+                    }
+                }
+            }
+            let test_main_class = ""
+            for pf in patch.files {
+                if pf.path.ends_with(".java") {
+                    compile_args.push(pf.path.clone())
+                    if test_main_class.is_empty() {
+                        test_main_class = infer_java_class_fqn(pf.path, pf.content)
+                    }
+                }
+            }
+            if test_main_class.is_empty() {
+                fail pemo_core.PemoError.make(422, "tests_check_failed", "no Java test class found in patch")
+            }
 
             // 1. Pristine compile & run MUST pass.
             let c1 = std.sys.Command { args: compile_args.clone(), cwd: td.path(), timeout_ns: 30_000_000_000, ..std.sys.command(javac_bin.clone()) }
             let _ = try { std.sys.Process.run(c1)? } catch {
-                std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "java_compile_failed", "javac failed: ${output.stderr}")
+                std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "java_compile_failed", "javac failed: ${pemo_core.tail_diagnostics(output.stderr, 2000)}")
                 std.sys.IoError { .. } => fail pemo_core.PemoError.make(500, "java_exec_error", "failed to invoke javac")
             }
-            let r1 = std.sys.Command { args: ["-Xmx256m", "-cp", "build_classes", "com.demo.PaymentsTest"], cwd: td.path(), timeout_ns: 15_000_000_000, ..std.sys.command(java_bin.clone()) }
+            let r1 = std.sys.Command { args: ["-Xmx256m", "-cp", "build_classes", test_main_class.clone()], cwd: td.path(), timeout_ns: 15_000_000_000, ..std.sys.command(java_bin.clone()) }
             let _ = try { std.sys.Process.run(r1)? } catch {
-                std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "tests_failed_pristine", "Java tests failed on pristine code: ${output.stderr}")
+                std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "tests_failed_pristine", "Java tests failed on pristine code: ${pemo_core.tail_diagnostics(output.stderr, 2000)}")
                 std.sys.IoError { .. } => fail pemo_core.PemoError.make(500, "java_exec_error", "failed to invoke java")
             }
 
-            // 2. Deliberately broken implementation MUST cause tests to FAIL!
-            write_workspace_file(td, "src/main/java/com/demo/Payments.java", "package com.demo;\npublic class Payments { public static int total(int[] values) { return 0; } }\n")?
-            let c2 = std.sys.Command { args: compile_args, cwd: td.path(), timeout_ns: 30_000_000_000, ..std.sys.command(javac_bin) }
-            let _ = try { std.sys.Process.run(c2)? } catch {
-                _ => fail pemo_core.PemoError.make(500, "mutation_compile_error", "broken Java mutant failed to compile")
-            }
-            let r2 = std.sys.Command { args: ["-Xmx256m", "-cp", "build_classes", "com.demo.PaymentsTest"], cwd: td.path(), timeout_ns: 15_000_000_000, ..std.sys.command(java_bin) }
-            let mutant_killed = try {
-                let _ = std.sys.Process.run(r2)?
-                false
-            } catch {
-                std.sys.Nonzero { .. } => true
-                std.sys.IoError { .. } => false
-            }
-            if !mutant_killed {
-                fail pemo_core.PemoError.make(422, "tests_not_effective", "generated Java tests still passed on broken Payments.total")
+            // 2. Deliberately broken implementation MUST cause tests to FAIL when a numeric total() target exists!
+            if !mutant_target_path.is_empty() {
+                let pkg_decl = if mutant_pkg.is_empty() { "" } else { "package $mutant_pkg;\n" }
+                write_workspace_file(td, mutant_target_path, "${pkg_decl}public class $mutant_cls { public static int total(int[] values) { return 0; } }\n")?
+                let c2 = std.sys.Command { args: compile_args, cwd: td.path(), timeout_ns: 30_000_000_000, ..std.sys.command(javac_bin) }
+                let _ = try { std.sys.Process.run(c2)? } catch {
+                    _ => fail pemo_core.PemoError.make(500, "mutation_compile_error", "broken Java mutant failed to compile")
+                }
+                let r2 = std.sys.Command { args: ["-Xmx256m", "-cp", "build_classes", test_main_class], cwd: td.path(), timeout_ns: 15_000_000_000, ..std.sys.command(java_bin) }
+                let mutant_killed = try {
+                    let _ = std.sys.Process.run(r2)?
+                    false
+                } catch {
+                    std.sys.Nonzero { .. } => true
+                    std.sys.IoError { .. } => false
+                }
+                if !mutant_killed {
+                    fail pemo_core.PemoError.make(422, "tests_not_effective", "generated Java tests still passed on broken implementation")
+                }
             }
             return ()
         }
@@ -177,7 +473,7 @@ pub layer WorkspaceTestVerify: pemo_runner_sdk.TestVerifySvc needs { std.sys.Env
         // Python verification using portable pytest / `python3 -m pytest` (preserving inherited PATH).
         let run1 = build_pytest_command(td.path())
         let _ = try { std.sys.Process.run(run1)? } catch {
-            std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "tests_failed_pristine", "pytest failed on pristine code: ${output.stdout}${output.stderr}")
+            std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "tests_failed_pristine", "pytest failed on pristine code: ${pemo_core.tail_diagnostics("${output.stdout}${output.stderr}", 2000)}")
             std.sys.IoError { .. } => fail pemo_core.PemoError.make(500, "pytest_exec_error", "failed to invoke pytest")
         }
 
@@ -219,8 +515,22 @@ pub layer WorkspaceJavaFixVerify: pemo_runner_sdk.CodeFixVerifySvc needs { std.s
         try { std.sys.Fs.make_dir_all(out_dir)? } catch {
             _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to mkdir build/classes")
         }
+        let compile_args: Vec<str> = ["-d", "build/classes"]
+        let seen_java: Vec<str> = []
+        for rf in repo_files {
+            if rf.path.ends_with(".java") && !seen_java.contains(rf.path) {
+                seen_java.push(rf.path.clone())
+                compile_args.push(rf.path.clone())
+            }
+        }
+        for pf in patch.files {
+            if pf.path.ends_with(".java") && !seen_java.contains(pf.path) {
+                seen_java.push(pf.path.clone())
+                compile_args.push(pf.path.clone())
+            }
+        }
         let cmd = std.sys.Command {
-            args: ["-d", "build/classes", "src/main/java/com/demo/Payments.java"]
+            args: compile_args
             cwd: td.path()
             timeout_ns: 30_000_000_000
             ..std.sys.command(javac_bin)
@@ -243,10 +553,11 @@ priv fn publish_batch_with_stale_guard(
     base_sha: str,
     actions: Vec<pemo_core.CommitAction>,
 ) -> pemo_runner_sdk.PublishOutcome needs { ServiceHttp } fails { pemo_core.PemoError } {
+    let target_branch = pemo_core.effective_branch(ctx.target)
     let commit_req = std.json.encode(WireOpCommit {
         project_id: ctx.target.project_id
         branch: branch.clone()
-        start_branch: "main"
+        start_branch: target_branch.clone()
         commit_message: commit_message.clone()
         actions: actions.clone()
     })
@@ -259,7 +570,7 @@ priv fn publish_batch_with_stale_guard(
     let mr_req = std.json.encode(WireOpMr {
         project_id: ctx.target.project_id
         source_branch: branch.clone()
-        target_branch: "main"
+        target_branch: target_branch.clone()
         title: title.clone()
         description: description.clone()
     })
@@ -269,9 +580,9 @@ priv fn publish_batch_with_stale_guard(
         std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid MR JSON")
     }
 
-    // Task 14 stale-base guard: refuse auto-merge if main moved from base_sha!
+    // Task 14 stale-base guard: refuse auto-merge if target_branch moved from base_sha!
     let merged = if ctx.auto_merge {
-        let (b_st, b_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/get_branch_sha", cfg.job_token, "", "{\"project_id\":${ctx.target.project_id},\"branch\":\"main\"}")?
+        let (b_st, b_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/get_branch_sha", cfg.job_token, "", "{\"project_id\":${ctx.target.project_id},\"branch\":${std.json.encode(target_branch)}}")?
         if b_st != 200 { fail decode_pemo_error(b_st, b_body) }
         let cur_sha = try { std.json.decode<WireBranchSha>(b_body)?.sha } catch {
             std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid branch sha JSON")
@@ -434,13 +745,22 @@ priv fn report_job_fail(cfg: RunnerHttpConfig, err: pemo_core.PemoError) -> () n
     }
 }
 
-/// Executes Wave P1 unit-tests recipe over strict HTTP layers + real pytest/javac mutation check.
-pub fn run_unit_tests_job_http(cfg: RunnerHttpConfig, since_version: str = "") -> pemo_recipes.RecipeSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ServiceHttp } fails { pemo_core.PemoError } {
+/// Executes Wave P1/P7 unit-tests recipe over strict HTTP layers + real Gradle/pytest/javac verification + bounded repair loop.
+pub fn run_unit_tests_job_http(cfg: RunnerHttpConfig, since_version: str = "", max_repairs: u64 = 2) -> pemo_recipes.RecipeSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ServiceHttp } fails { pemo_core.PemoError } {
     let (cl_st, cl_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/claim", cfg.job_token, "", "{\"runner_id\":\"${cfg.runner_id}\"}")?
     if cl_st != 200 { fail decode_pemo_error(cl_st, cl_body) }
+    let env_repairs = (std.sys.Env.var("PEMO_MAX_REPAIRS") ?? "").trim()
+    let eff_repairs = if env_repairs.is_empty() {
+        max_repairs
+    } else {
+        try { std.num.parse_u64(env_repairs)? } catch {
+            std.Malformed {} => max_repairs
+            std.Overflow {} => 2u64
+        }
+    }
     try {
         provide { HttpOrchestrator(cfg), HttpGitLab(cfg), HttpLlm(cfg), WorkspaceTestVerify, HttpCodePublisher(cfg) } {
-            pemo_recipes.run_unit_tests(since_version)?
+            pemo_recipes.run_unit_tests(since_version, eff_repairs)?
         }
     } catch {
         err => {

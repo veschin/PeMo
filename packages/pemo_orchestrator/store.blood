@@ -187,14 +187,15 @@ pub fn create_or_dedupe_job(mut conn: pg.Conn, req: CreateJobReq, secret: str, n
     if req.target.key.trim().is_empty() || req.target.project_id == 0 {
         fail pemo_core.PemoError.make(400, "invalid_target", "target key and project_id are required")
     }
+    pemo_core.validate_target_spec(req.target)?
     if req.input_version.trim().is_empty() {
         fail pemo_core.PemoError.make(400, "invalid_input_version", "input_version is required")
     }
 
-    // Validate pod spec before creating any job (FR-O-02).
+    // Validate pod spec before creating any job (FR-O-02, FR-PG-08).
     let job_key_seed = "${req.recipe}:${req.target.key}:${req.input_version}"
     let job_id = "job-${pemo_core.sha256_hex(job_key_seed)[0..16]}"
-    let pod_spec = build_runner_job_spec(job_id, req.image)
+    let pod_spec = build_runner_job_spec(job_id, req.image, "pemo", 1, req.recipe, req.target.verify_cmd)
     validate_k8s_job_spec(pod_spec)?
 
     let trace_id = if req.trace_id.is_empty() {
@@ -642,7 +643,7 @@ pub fn complete_job(mut conn: pg.Conn, job_id: str, runner_id: str, terminal_sta
     }
     let n = try {
         conn.exec(
-            "UPDATE core.jobs SET status = $3, lease_owner = NULL, lease_until = NULL, finished_at = NOW(), updated_at = NOW() WHERE job_id = $1 AND status = 'running' AND lease_owner = $2",
+            "UPDATE core.jobs SET status = $3, lease_owner = NULL, lease_until = NULL, error_code = NULL, error_message = NULL, retryable = FALSE, finished_at = NOW(), updated_at = NOW() WHERE job_id = $1 AND status = 'running' AND lease_owner = $2",
             [pg.Param.text(job_id), pg.Param.text(runner_id), pg.Param.text(terminal_status)],
             0,
             .None,

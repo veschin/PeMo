@@ -413,6 +413,225 @@ test "bad path + happy path: connector-llm FR-L-02 (streaming SSE, tool-calling,
     }
 }
 
+test "bad path + happy path: Wave P7 T37 HTTP timeout bounds and split prompt/completion pricing (FR-PG-01, FR-PG-02)" {
+    // Bad paths: invalid timeout bounds and negative pricing rejected before any upstream call.
+    assert (try { parse_http_timeout_ms("1000")? }).is_err()
+    assert (try { parse_http_timeout_ms("9999999")? }).is_err()
+    assert (try { parse_http_timeout_ms("not-a-number")? }).is_err()
+    assert (try { validate_llm_pricing(LlmPricing { input_per_1m_usd: -0.1, output_per_1m_usd: 1.0 })? }).is_err()
+    assert (try { validate_llm_pricing(LlmPricing { input_per_1m_usd: 0.5, output_per_1m_usd: -1.0 })? }).is_err()
+
+    // Happy paths: default timeout is 180s; explicit override accepted.
+    assert parse_http_timeout_ms("")? == 180_000
+    assert parse_http_timeout_ms("150000")? == 150_000
+    let t180 = make_http_timeout(180_000)
+    assert t180.headers_ms == 180_000
+    assert t180.idle_ms == 180_000
+    assert t180.total_ms == 180_000
+
+    // Happy path: DeepSeek split prompt/completion pricing (8706 in @ $0.27/1M + 15298 out @ $1.10/1M ~= $0.019178).
+    let ds = default_pricing_for_model("deepseek-flash")
+    let ds_cost = compute_llm_cost_usd(8706, 15298, 24004, ds)?
+    assert ds_cost > 0.019 && ds_cost < 0.020
+
+    // Bad path: negative pricing override fails llm_chat_completions_ext with invalid_pricing_config and 0 mock LLM calls.
+    provide { std.sys.Host, pemo_mocks.MockApp, UpstreamHttp.FromApp } {
+        let _ = http.call(.Post, "/_admin/reset", "Host: mock-llm\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+        let bad_p = try {
+            llm_chat_completions_ext(
+                pemo_core.FIXTURE_TOKEN,
+                "deepseek-flash",
+                "sys",
+                "def total(prices): return sum(prices)",
+                "low",
+                pemo_core.Budget {},
+                0,
+                0.0,
+                true,
+                [],
+                "",
+                [],
+                "",
+                .Some(LlmPricing { input_per_1m_usd: -1.0, output_per_1m_usd: 1.0 }),
+            )?
+        }
+        assert bad_p.is_err()
+        let m_r = http.call(.Get, "/_admin/metrics", "Host: mock-llm\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+        let m_txt = match m_r.body { .Text(t) => t.clone(), _ => "" }
+        assert m_txt.contains("\"llm_completions\":0")
+
+        // Bad path: output-heavy pricing breaches tight cost budget -> 422 budget_exceeded.
+        let tight = try {
+            llm_chat_completions_ext(
+                pemo_core.FIXTURE_TOKEN,
+                "custom-expensive",
+                "Generate docs/llm/ files",
+                "def total(prices): return sum(prices)",
+                "low",
+                pemo_core.Budget { max_tokens: 10000, max_cost_usd: 0.00001 },
+                0,
+                0.0,
+                true,
+                [],
+                "",
+                [],
+                "",
+                .Some(LlmPricing { input_per_1m_usd: 10.0, output_per_1m_usd: 500.0 }),
+            )?
+        }
+        assert tight.is_err()
+
+        // Happy path: realistic split cost via streaming SSE (120 in, 45 out on deepseek-flash).
+        let ok_res = llm_chat_completions_ext(
+            pemo_core.FIXTURE_TOKEN,
+            "deepseek-flash",
+            "Generate docs/llm/ files",
+            "def total(prices): return sum(prices)",
+            "low",
+            pemo_core.Budget {},
+            0,
+            0.0,
+            true,
+        )?
+        assert ok_res.streamed
+        assert ok_res.prompt_tokens == 120
+        assert ok_res.completion_tokens == 45
+        assert ok_res.cost_usd > 0.00008 && ok_res.cost_usd < 0.00009
+    }
+}
+
+test "bad path + happy path: Wave P7 T39 GitLab API v4 adapter (/tree, /compare git diff, /archive.tar.gz, get_file=0; FR-PG-05)" {
+    provide { std.sys.Host, pemo_mocks.MockApp, UpstreamHttp.FromApp } {
+        let _ = http.call(.Post, "/_admin/reset", "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+
+        // Bad paths: missing branch -> 404 not_found; invalid token -> 401; oversize archive -> 422 snapshot_limit_exceeded.
+        assert (try { gitlab_v4_get_source_version(pemo_core.FIXTURE_TOKEN, 102, "no-such-branch", "src/**", "docs/llm/**")? }).is_err()
+        assert (try { gitlab_v4_get_source_version("wrong-token", 102, "main", "src/**", "docs/llm/**")? }).is_err()
+        assert (try { gitlab_v4_get_snapshot(pemo_core.FIXTURE_TOKEN, 102, "main", "src/**", "docs/llm/**", 10)? }).is_err()
+
+        // Create branch `dev` with a docs-only change vs `main` -> compare delta MUST be empty (noop)!
+        let _ = http.call(
+            .Post,
+            "/_admin/gitlab/projects/102/files",
+            "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n",
+            r##"{"action":"create","branch":"dev-docs-only","file_path":"docs/llm/overview.md","content":"# payments\n\nDocs only change.\n"}"##,
+        )
+        let d_noop = gitlab_v4_get_delta(pemo_core.FIXTURE_TOKEN, 102, "dev-docs-only", "main", "src/**,app/src/**", "docs/llm/**", "docs/llm/**")?
+        assert d_noop.files.is_empty()
+
+        // Create branch `dev-src` modifying a multi-module source file -> /compare returns REAL unified git diff + content!
+        let _ = http.call(
+            .Post,
+            "/_admin/gitlab/projects/102/files",
+            "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n",
+            r#"{"action":"create","branch":"dev-src","file_path":"app/src/main/resources/sql/query.sql","content":"SELECT id FROM orders WHERE active = 1;\n"}"#,
+        )
+        let sv_v4 = gitlab_v4_get_source_version(pemo_core.FIXTURE_TOKEN, 102, "dev-src", "app/src/**", "docs/llm/**")?
+        assert !sv_v4.base_sha.is_empty()
+        assert sv_v4.source_version.len() == 64
+
+        let snap_v4 = gitlab_v4_get_snapshot(pemo_core.FIXTURE_TOKEN, 102, "dev-src", "app/src/**", "docs/llm/**")?
+        assert snap_v4.files.len() == 1
+        assert snap_v4.files[0].path == "app/src/main/resources/sql/query.sql"
+
+        let delta_v4 = gitlab_v4_get_delta(pemo_core.FIXTURE_TOKEN, 102, "dev-src", "main", "app/src/**", "docs/llm/**", "docs/llm/**")?
+        assert delta_v4.files.len() == 1
+        assert delta_v4.files[0].path == "app/src/main/resources/sql/query.sql"
+        assert delta_v4.files[0].diff.contains("+SELECT id FROM orders")
+        assert delta_v4.files[0].content.contains("SELECT id FROM orders")
+
+        // Verify NFR-RW-01: ZERO per-file get_file calls across all v4 operations!
+        let m_r = http.call(.Get, "/_admin/metrics", "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+        let m_txt = match m_r.body { .Text(t) => t.clone(), _ => "" }
+        assert m_txt.contains("\"gitlab_get_file\":0")
+    }
+}
+
+layer LiveGitLabV4WireMock(infinite_tree: bool): UpstreamHttp {
+    fn send(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let _ = host
+        let _ = auth_token
+        let _ = idem_key
+        let _ = body
+        if target.contains("/repository/branches/") {
+            return (200, r#"{"name":"dev","commit":{"id":"abcdef0123456789abcdef0123456789abcdef01"}}"#)
+        }
+        if target.contains("/repository/tree?") && infinite_tree {
+            let items: Vec<str> = []
+            for i in 0..100 {
+                items.push("{\"id\":\"blob$i\",\"path\":\"src/F$i.java\",\"type\":\"blob\"}")
+            }
+            return (200, "[${std.text.join(items, ",")}]")
+        }
+        // Standard live GitLab API v4 commit response: NO `branch` and NO `actions` fields!
+        if method == .Post && target.ends_with("/repository/commits") {
+            return (201, r#"{"id":"9988776655443322110099887766554433221100","short_id":"99887766","title":"docs update"}"#)
+        }
+        // Standard live GitLab API v4 MR response: `"sha": null` on freshly created MR!
+        if method == .Post && target.ends_with("/merge_requests") {
+            return (201, r#"{"id":701,"iid":42,"web_url":"https://gitlab.example/p/-/merge_requests/42","state":"opened","source_branch":"pemo/b","target_branch":"dev","sha":null}"#)
+        }
+        // Standard live GitLab API v4 merge response: `"merged_at": null` on queued merge!
+        if method == .Put && target.ends_with("/merge") {
+            return (200, r#"{"state":"merged","merged_at":null}"#)
+        }
+        (404, r#"{"message":"404 Not Found"}"#)
+    }
+
+    fn send_bytes(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, Vec<u8>) fails { pemo_core.PemoError } {
+        let _ = host
+        let _ = method
+        let _ = target
+        let _ = auth_token
+        let _ = idem_key
+        let _ = body
+        (404, [])
+    }
+}
+
+test "bad path + happy path: live GitLab API v4 wire decoding (missing branch/actions, null sha/merged_at) and tree pagination limit" {
+    provide { std.sys.Host } {
+        // Bad path: tree exceeding MAX_GITLAB_TREE_PAGES fails with 422 tree_pagination_limit_exceeded (never silently truncates!).
+        let over_tree = try {
+            provide { LiveGitLabV4WireMock(true) } {
+                gitlab_v4_get_source_version("tok", 101, "dev", "src/**", "docs/llm/**")?
+            }
+        }
+        match over_tree {
+            .Err(e) => assert e.code == "tree_pagination_limit_exceeded"
+            .Ok(_) => assert false
+        }
+
+        // Happy path: live GitLab v4 commit/MR/merge JSON shapes decode cleanly and backfill branch/actions/sha/merged_at.
+        let cfg = pg.Config.from_url(TEST_PG_URL)?
+        let conn = pg.connect(cfg)?
+        defer pg.Conn.close(move conn)
+        let _ = conn.exec("DELETE FROM core.actions WHERE job_id = 'job-v4-wire'", [], 0, .None)?
+        let claims = sample_claims("job-v4-wire", 101)
+
+        provide { LiveGitLabV4WireMock(false) } {
+            let kc = pemo_core.IdempotencyKey.parse("v4-wire:101:commit")?
+            let c_res = gitlab_create_commit(
+                mut conn, claims.clone(), "tok", kc, 101, "pemo/b", "dev", "msg",
+                [pemo_core.CommitAction { action: "create", file_path: "docs/llm/a.md", content: "# A\n" }],
+            )?
+            assert c_res.id == "9988776655443322110099887766554433221100"
+            assert c_res.branch == "pemo/b"
+            assert c_res.actions == 1
+
+            let km = pemo_core.IdempotencyKey.parse("v4-wire:101:mr")?
+            let m_res = gitlab_create_merge_request(mut conn, claims.clone(), "tok", km, 101, "pemo/b", "dev", "title", "desc")?
+            assert m_res.iid == 42
+            assert m_res.sha == ""
+
+            let kg = pemo_core.IdempotencyKey.parse("v4-wire:101:merge")?
+            let g_res = gitlab_merge_mr(mut conn, claims, "tok", kg, 101, 42)?
+            assert g_res.state == "merged"
+            assert g_res.merged_at == ""
+        }
+    }
+}
+
 test "ZAI live provider smoke (gated by PEMO_REAL_LLM=1; FR-ZAI-01)" {
     provide { std.sys.Host } {
         let enabled = (std.sys.Env.var("PEMO_REAL_LLM") ?? "0") == "1"

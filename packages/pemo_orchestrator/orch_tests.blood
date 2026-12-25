@@ -40,6 +40,17 @@ test "bad path: forbidden k8s pod specs are rejected" {
         ..valid.clone()
     }
     assert (try { validate_k8s_job_spec(sec)? }).is_err()
+
+    // Wave P7 FR-PG-08: Java/Gradle recipes get 1Gi/2Gi RAM and 2Gi workspace; lightweight stays 128Mi/384Mi.
+    assert valid.containers[0].mem_limit == "384Mi"
+    let java_ut = build_runner_job_spec("job-java-ut", "pemo/runner-unit-tests:dev", "pemo", 1, "unit-tests-java", "./gradlew checkstyleMain test jacocoTestReport --no-daemon")
+    validate_k8s_job_spec(java_ut.clone())?
+    assert java_ut.containers[0].mem_request == "1Gi"
+    assert java_ut.containers[0].mem_limit == "2Gi"
+    assert java_ut.containers[0].cpu_limit == "2"
+    let java_json = build_k8s_batch_job_json(java_ut, "job-java-ut", "tok", "unit-tests-java", 600, "http://orch:9000", "http://gl:8080", "http://llm:8080")?
+    assert java_json.contains("\"memory\":\"2Gi\"")
+    assert java_json.contains("\"sizeLimit\":\"2Gi\"")
 }
 
 test "bad path: orchestrator dedupe, target lock race, cancel race, budget breach on live PG 16" {
@@ -204,6 +215,17 @@ test "happy path: lease expiry resumes from saved step and trace records steps a
         assert tr.status == "completed"
         assert tr.steps.len() == 2
         assert tr.usage.tokens == 165
+
+        // Wave P7 FR-PG-03: stale lease_expired error_code MUST be cleared on terminal success!
+        let err_check = conn.query(
+            "SELECT COALESCE(error_code, ''), COALESCE(error_message, ''), retryable::text FROM core.jobs WHERE job_id = $1",
+            [pg.Param.text(j.job_id)],
+            0,
+            .None,
+        )?
+        assert cell_str(err_check.rows[0], 0) == ""
+        assert cell_str(err_check.rows[0], 1) == ""
+        assert cell_str(err_check.rows[0], 2) == "false"
     }
 }
 

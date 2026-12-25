@@ -448,12 +448,353 @@ test "e2e Waves P1-P5: unit-tests (Py+Java), SVACE/Trivy Java, Confluence RAG, J
             assert m_all6.gitlab_merges == 6
 
             // =========================================================================
+            // WAVE P7 T38: MULTI-MODULE app/src/** + NON-MAIN BRANCH `dev` (FR-PG-04)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "p7-mm-docs-dev")?
+            // Bad path: unsafe verify_cmd rejected by Orchestrator (0 jobs created).
+            let bad_cmd_job = try {
+                pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                    recipe: "unit-tests-java"
+                    target: pemo_core.TargetSpec {
+                        key: "p7-mm-bad-cmd"
+                        project_id: 102
+                        service: "payments-api"
+                        language: "java"
+                        verify_cmd: "./gradlew test; cat /etc/passwd"
+                    }
+                    input_version: "bad-cmd-1"
+                }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            }
+            assert bad_cmd_job.is_err()
+
+            // Create multi-module source under app/src/main/java/** on branch `dev`!
+            let _ = http.call(
+                .Post,
+                "/_admin/gitlab/projects/102/files",
+                "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n",
+                r#"{"action":"create","branch":"dev","file_path":"app/src/main/java/com/demo/Payments.java","content":"package com.demo;\npublic class Payments { public static int total(int[] v) { int s=0; for(int x:v) s+=x; return s; } }\n"}"#,
+            )
+            let mm_target = pemo_core.TargetSpec {
+                key: "p7-mm-docs-dev"
+                project_id: 102
+                service: "payments-api"
+                language: "java"
+                default_branch: "dev"
+                source_paths: "app/src/main/java/**"
+                output_paths: "docs/llm/**"
+            }
+            let j_mm = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, mm_target, "llm-docs-java", false, false)?
+            let mm_sum = pemo_runner.run_llm_docs_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_mm.job_id
+                job_token: j_mm.job_token
+                runner_id: "r-mm-dev"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            })?
+            assert mm_sum.status == "awaiting_review"
+            assert !mm_sum.merged
+            assert mm_sum.mr_iid == 1
+            let mr_list_r = http.call(.Get, "/api/v4/projects/102/merge_requests", "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+            let mr_list_txt = resp_text(mr_list_r)
+            assert mr_list_txt.contains("\"target_branch\":\"dev\"")
+            assert read_mock_metrics()?.gitlab_get_file == 0
+
+            // =========================================================================
             // WAVE P5 TASK 33: ZAI PROVIDER AUTH & SECRET REDACTION GUARD
             // =========================================================================
             let no_key_err = try {
                 pemo_connector.llm_chat_completions("", "glm-5.3-flash", "sys", "def total(prices", "low", pemo_core.Budget {}, 0, 0.0)?
             }
             assert no_key_err.is_err()
+        }
+    }
+}
+
+layer SelfHealingJavaTestLlm(
+    prompts_seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    heal_on_call: u64,
+): pemo_runner_sdk.LlmSvc {
+    fn chat(system_prompt: str, user_prompt: str, reasoning_effort: str) -> pemo_runner_sdk.LlmCompletion fails { pemo_core.PemoError } {
+        let _ = system_prompt
+        let _ = reasoning_effort
+        let call_num = std.sync.Shared.with_mutex(prompts_seen, { mut v =>
+            v.push(user_prompt.clone())
+            v.len()
+        })
+        if heal_on_call > 0 && call_num >= heal_on_call {
+            return pemo_runner_sdk.LlmCompletion {
+                content: std.json.encode(pemo_core.DocsPatch {
+                    files: [pemo_core.DocsPatchFile {
+                        path: "src/test/java/com/demo/PaymentsTest.java"
+                        content: "package com.demo;\npublic class PaymentsTest {\n    public static void main(String[] args) {\n        int got = Payments.total(new int[]{2, 3, 5});\n        if (got != 10) { throw new AssertionError(\"expected 10, got \" + got); }\n    }\n}\n"
+                    }]
+                    summary: "healed java unit test"
+                })
+                reasoning_content: "fixed compile error"
+                prompt_tokens: 150
+                completion_tokens: 80
+                total_tokens: 230
+                cost_usd: 0.00013
+            }
+        }
+        pemo_runner_sdk.LlmCompletion {
+            content: std.json.encode(pemo_core.DocsPatch {
+                files: [pemo_core.DocsPatchFile {
+                    path: "src/test/java/com/demo/PaymentsTest.java"
+                    content: "package com.demo;\npublic class PaymentsTest {\n    public static void main(String[] args) {\n        Payments.nonExistentMethod();\n    }\n}\n"
+                }]
+                summary: "broken java unit test"
+            })
+            reasoning_content: "first broken attempt"
+            prompt_tokens: 100
+            completion_tokens: 50
+            total_tokens: 150
+            cost_usd: 0.00008
+        }
+    }
+}
+
+test "e2e Wave P7 T41 bounded repair-loop: bad-path exhaustion, budget stop, crash resume, and happy-path compile self-heal (FR-PG-07)" {
+    provide { std.sys.Host, pemo_mocks.MockApp, pemo_connector.UpstreamHttp.FromApp } {
+        let (orch_cfg, gl_cfg, llm_cfg) = make_orch_gl_llm_cfgs()
+        let conn = pemo_orchestrator.connect_pg(E2E_PG_URL)?
+        defer pg.Conn.close(move conn)
+        let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+
+        provide { InProcessMesh(orch_cfg, gl_cfg, llm_cfg) } {
+            // 1. BAD PATH: persistently broken compile output exhausts max_repairs=2 -> retryable=false, 0 commits, 0 MRs!
+            reset_mocks()
+            clean_target(mut conn, "p7-repair-exhaust")?
+            let j_ex = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests-java"
+                target: pemo_core.TargetSpec { key: "p7-repair-exhaust", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "rep-ex-1"
+                auto_merge: false
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let ex_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_ex.job_id.clone(), job_token: j_ex.job_token.clone(), runner_id: "r-rep-ex",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }
+            let _ = pemo_orchestrator.claim_job(mut conn, j_ex.job_id.clone(), "r-rep-ex")?
+            let ex_prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move ex_prompts)
+            let ex_res = try {
+                provide {
+                    pemo_runner.HttpOrchestrator(ex_cfg),
+                    pemo_runner.HttpGitLab(ex_cfg),
+                    SelfHealingJavaTestLlm(ex_prompts, 0),
+                    pemo_runner.WorkspaceTestVerify,
+                    pemo_runner.HttpCodePublisher(ex_cfg),
+                } {
+                    pemo_recipes.run_unit_tests("", 2)?
+                }
+            }
+            match ex_res {
+                .Err(e) => {
+                    assert e.code == "java_compile_failed"
+                    assert !e.retryable
+                }
+                .Ok(_) => assert false
+            }
+            let ex_calls = std.sync.Shared.with_mutex(ex_prompts, { v => v.len() })
+            assert ex_calls == 3 // round 0 + 2 repair rounds
+            let ex_p1 = std.sync.Shared.with_mutex(ex_prompts, { v => v[1].clone() })
+            assert ex_p1.contains("REPAIR ATTEMPT 1")
+            assert ex_p1.contains("java_compile_failed")
+            assert ex_p1.contains("nonExistentMethod")
+            let m_ex = read_mock_metrics()?
+            assert m_ex.gitlab_commits == 0 && m_ex.gitlab_mrs == 0
+            let _ = pemo_orchestrator.fail_job(mut conn, j_ex.job_id.clone(), "r-rep-ex", "java_compile_failed", "exhausted", false)?
+            let tr_ex = pemo_orchestrator.get_trace(mut conn, j_ex.job_id)?
+            assert tr_ex.steps.len() == 7 // analyze + 3*(generate + verify-r*)
+
+            // 2. BAD PATH: tight budget (max_turns=1) halts repair loop before calling LLM a second time!
+            reset_mocks()
+            clean_target(mut conn, "p7-repair-budget")?
+            let j_bg = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests-java"
+                target: pemo_core.TargetSpec { key: "p7-repair-budget", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "rep-bg-1"
+                budget: pemo_core.Budget { max_turns: 1, max_tokens: 40000, max_cost_usd: 1.0, deadline_sec: 600 }
+                auto_merge: false
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let bg_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_bg.job_id.clone(), job_token: j_bg.job_token.clone(), runner_id: "r-rep-bg",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }
+            let _ = pemo_orchestrator.claim_job(mut conn, j_bg.job_id.clone(), "r-rep-bg")?
+            let bg_prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move bg_prompts)
+            let bg_res = try {
+                provide {
+                    pemo_runner.HttpOrchestrator(bg_cfg),
+                    pemo_runner.HttpGitLab(bg_cfg),
+                    SelfHealingJavaTestLlm(bg_prompts, 2),
+                    pemo_runner.WorkspaceTestVerify,
+                    pemo_runner.HttpCodePublisher(bg_cfg),
+                } {
+                    pemo_recipes.run_unit_tests("", 2)?
+                }
+            }
+            assert bg_res.is_err()
+            assert std.sync.Shared.with_mutex(bg_prompts, { v => v.len() }) == 1
+            assert read_mock_metrics()?.gitlab_mrs == 0
+            let _ = pemo_orchestrator.fail_job(mut conn, j_bg.job_id, "r-rep-bg", "java_compile_failed", "budget stopped repair", false)?
+
+            // 3. HAPPY PATH: round 0 fails real OpenJDK javac -> round 1 receives javac error -> heals & publishes 1 MR!
+            reset_mocks()
+            clean_target(mut conn, "p7-repair-heal")?
+            let j_hl = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests-java"
+                target: pemo_core.TargetSpec { key: "p7-repair-heal", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "rep-heal-1"
+                auto_merge: false
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let hl_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_hl.job_id.clone(), job_token: j_hl.job_token.clone(), runner_id: "r-rep-hl",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }
+            let _ = pemo_orchestrator.claim_job(mut conn, j_hl.job_id.clone(), "r-rep-hl")?
+            let hl_prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move hl_prompts)
+            let hl_sum = provide {
+                pemo_runner.HttpOrchestrator(hl_cfg),
+                pemo_runner.HttpGitLab(hl_cfg),
+                SelfHealingJavaTestLlm(hl_prompts, 2),
+                pemo_runner.WorkspaceTestVerify,
+                pemo_runner.HttpCodePublisher(hl_cfg),
+            } {
+                pemo_recipes.run_unit_tests("", 2)?
+            }
+            assert hl_sum.status == "awaiting_review"
+            assert !hl_sum.merged
+            assert hl_sum.mr_iid == 1
+            assert hl_sum.tokens_used == 380 // 150 (round 0) + 230 (round 1)
+            assert std.sync.Shared.with_mutex(hl_prompts, { v => v.len() }) == 2
+            let m_hl = read_mock_metrics()?
+            assert m_hl.gitlab_get_file == 0 && m_hl.gitlab_delta == 1 && m_hl.gitlab_commits == 1 && m_hl.gitlab_mrs == 1 && m_hl.gitlab_merges == 0
+
+            // 4. CRASH-RESUME MID-REPAIR: saved analyze + generate + verify-r0 -> resumed runner jumps straight to round 1!
+            reset_mocks()
+            clean_target(mut conn, "p7-repair-resume")?
+            let j_rs = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests-java"
+                target: pemo_core.TargetSpec { key: "p7-repair-resume", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "rep-res-1"
+                auto_merge: false
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let _ = pemo_orchestrator.claim_job(mut conn, j_rs.job_id.clone(), "r-rs-1")?
+            let d_rs = pemo_connector.gitlab_get_delta(pemo_core.FIXTURE_TOKEN, 102, "main", "", "src/main/java/**", "src/test/java/**", "src/test/java/**")?
+            let an_h = pemo_core.sha256_hex("ut-analyze:102:rep-res-1:")
+            let _ = pemo_orchestrator.save_step(mut conn, j_rs.job_id.clone(), pemo_orchestrator.SaveStepReq {
+                runner_id: "r-rs-1", step_name: "analyze", step_order: 1, input_hash: an_h, status: "completed",
+                output_json: "{\"base_sha\":${std.json.encode(d_rs.base_sha)},\"source_version\":${std.json.encode(d_rs.source_version)},\"files\":${std.json.encode(d_rs.files)},\"existing\":${std.json.encode(d_rs.existing)}}",
+            })?
+            let gen0_h = pemo_core.sha256_hex("ut-generate:${d_rs.source_version}:${d_rs.base_sha}")
+            let _ = pemo_orchestrator.save_step(mut conn, j_rs.job_id.clone(), pemo_orchestrator.SaveStepReq {
+                runner_id: "r-rs-1", step_name: "generate", step_order: 2, input_hash: gen0_h, status: "completed",
+                output_json: r#"{"patch":{"files":[{"path":"src/test/java/com/demo/PaymentsTest.java","content":"broken"}],"summary":"bad"},"tokens_used":100,"cost_usd":0.0001}"#,
+                tokens_used: 100, cost_usd: 0.0001,
+            })?
+            let _ = pemo_orchestrator.save_step(mut conn, j_rs.job_id.clone(), pemo_orchestrator.SaveStepReq {
+                runner_id: "r-rs-1", step_name: "verify-r0", step_order: 3, input_hash: "vf0", status: "failed",
+                output_json: r#"{"error_code":"java_compile_failed","error_message":"cannot find symbol nonExistentMethod"}"#,
+            })?
+            let _ = conn.exec("UPDATE core.jobs SET lease_until = NOW() - INTERVAL '5 seconds' WHERE job_id = $1", [pg.Param.text(j_rs.job_id)], 0, .None)?
+            let _ = pemo_orchestrator.expire_stale_leases(mut conn)?
+            let _ = pemo_orchestrator.claim_job(mut conn, j_rs.job_id.clone(), "r-rs-2")?
+            let rs_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_rs.job_id.clone(), job_token: j_rs.job_token.clone(), runner_id: "r-rs-2",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }
+            let rs_prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move rs_prompts)
+            let rs_sum = provide {
+                pemo_runner.HttpOrchestrator(rs_cfg),
+                pemo_runner.HttpGitLab(rs_cfg),
+                SelfHealingJavaTestLlm(rs_prompts, 1), // heals on its 1st call (= round 1, round 0 was skipped!)
+                pemo_runner.WorkspaceTestVerify,
+                pemo_runner.HttpCodePublisher(rs_cfg),
+            } {
+                pemo_recipes.run_unit_tests("", 2)?
+            }
+            assert rs_sum.status == "awaiting_review"
+            assert rs_sum.mr_iid == 1
+            assert std.sync.Shared.with_mutex(rs_prompts, { v => v.len() }) == 1 // round 0 NOT replayed!
+            assert std.sync.Shared.with_mutex(rs_prompts, { v => v[0].clone() }).contains("REPAIR ATTEMPT 1")
+            // Stale lease_expired cleared on terminal success!
+            let err_c = conn.query("SELECT COALESCE(error_code, '') FROM core.jobs WHERE job_id = $1", [pg.Param.text(j_rs.job_id)], 0, .None)?
+            let err_s = match err_c.rows[0][0] { .Some(bs) => std.text.from_utf8_lossy(bs.view_of()), .None => "" }
+            assert err_s == ""
+
+            // 5. CRASH-RESUME WITH >4000-BYTE ERROR + ALREADY-SAVED generate-r1:
+            // Verifies truncated diag_msg matches between live round 0->1 and resumed round 1 (NO 409 step_input_mismatch!).
+            reset_mocks()
+            clean_target(mut conn, "p7-repair-longerr")?
+            let j_le = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests-java"
+                target: pemo_core.TargetSpec { key: "p7-repair-longerr", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "rep-le-1"
+                auto_merge: false
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let _ = pemo_orchestrator.claim_job(mut conn, j_le.job_id.clone(), "r-le-1")?
+            let d_le = pemo_connector.gitlab_get_delta(pemo_core.FIXTURE_TOKEN, 102, "main", "", "src/main/java/**", "src/test/java/**", "src/test/java/**")?
+            let long_raw = ""
+            for _ in 0..80 { long_raw.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n") }
+            assert long_raw.len() > 4000
+            let diag_le = pemo_core.tail_diagnostics(long_raw, 3500)
+            let an_le_h = pemo_core.sha256_hex("ut-analyze:102:rep-le-1:")
+            let _ = pemo_orchestrator.save_step(mut conn, j_le.job_id.clone(), pemo_orchestrator.SaveStepReq {
+                runner_id: "r-le-1", step_name: "analyze", step_order: 1, input_hash: an_le_h, status: "completed",
+                output_json: "{\"base_sha\":${std.json.encode(d_le.base_sha)},\"source_version\":${std.json.encode(d_le.source_version)},\"files\":${std.json.encode(d_le.files)},\"existing\":${std.json.encode(d_le.existing)}}",
+            })?
+            let gen0_le_h = pemo_core.sha256_hex("ut-generate:${d_le.source_version}:${d_le.base_sha}")
+            let _ = pemo_orchestrator.save_step(mut conn, j_le.job_id.clone(), pemo_orchestrator.SaveStepReq {
+                runner_id: "r-le-1", step_name: "generate", step_order: 2, input_hash: gen0_le_h, status: "completed",
+                output_json: r#"{"patch":{"files":[{"path":"src/test/java/com/demo/PaymentsTest.java","content":"broken"}],"summary":"bad"},"tokens_used":100,"cost_usd":0.0001}"#,
+                tokens_used: 100, cost_usd: 0.0001,
+            })?
+            let _ = pemo_orchestrator.save_step(mut conn, j_le.job_id.clone(), pemo_orchestrator.SaveStepReq {
+                runner_id: "r-le-1", step_name: "verify-r0", step_order: 3, input_hash: "vf0-le", status: "failed",
+                output_json: "{\"error_code\":\"java_compile_failed\",\"error_message\":${std.json.encode(diag_le)}}",
+            })?
+            let salt_le = pemo_core.sha256_hex("java_compile_failed:$diag_le")
+            let gen1_le_h = pemo_core.sha256_hex("ut-generate:${d_le.source_version}:${d_le.base_sha}:r1:$salt_le")
+            let healed_patch = pemo_core.DocsPatch {
+                files: [pemo_core.DocsPatchFile {
+                    path: "src/test/java/com/demo/PaymentsTest.java"
+                    content: "package com.demo;\npublic class PaymentsTest {\n    public static void main(String[] args) {\n        if (Payments.total(new int[]{1, 4}) != 5) { throw new AssertionError(\"bad\"); }\n    }\n}\n"
+                }]
+                summary: "saved round 1 fix"
+            }
+            let _ = pemo_orchestrator.save_step(mut conn, j_le.job_id.clone(), pemo_orchestrator.SaveStepReq {
+                runner_id: "r-le-1", step_name: "generate-r1", step_order: 4, input_hash: gen1_le_h, status: "completed",
+                output_json: "{\"patch\":${std.json.encode(healed_patch)},\"tokens_used\":120,\"cost_usd\":0.00012}",
+                tokens_used: 120, cost_usd: 0.00012,
+            })?
+            let _ = conn.exec("UPDATE core.jobs SET lease_until = NOW() - INTERVAL '5 seconds' WHERE job_id = $1", [pg.Param.text(j_le.job_id)], 0, .None)?
+            let _ = pemo_orchestrator.expire_stale_leases(mut conn)?
+            let _ = pemo_orchestrator.claim_job(mut conn, j_le.job_id.clone(), "r-le-2")?
+            let le_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_le.job_id.clone(), job_token: j_le.job_token.clone(), runner_id: "r-le-2",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }
+            let le_prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move le_prompts)
+            let le_sum = provide {
+                pemo_runner.HttpOrchestrator(le_cfg),
+                pemo_runner.HttpGitLab(le_cfg),
+                SelfHealingJavaTestLlm(le_prompts, 0),
+                pemo_runner.WorkspaceTestVerify,
+                pemo_runner.HttpCodePublisher(le_cfg),
+            } {
+                pemo_recipes.run_unit_tests("", 2)?
+            }
+            assert le_sum.status == "awaiting_review"
+            assert le_sum.mr_iid == 1
+            assert std.sync.Shared.with_mutex(le_prompts, { v => v.len() }) == 0 // reused saved generate-r1 without 409 mismatch!
         }
     }
 }

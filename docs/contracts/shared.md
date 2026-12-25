@@ -74,7 +74,8 @@ their native error shapes from `docs/contracts/mock-wire.md`.
 - Orchestrator: lease `60s`, heartbeat `15s`, max attempts `3`, backoff
   `[2s, 10s, 30s]`, job deadline `900s`, finished-job TTL `600s`.
 - Request timeouts: step save `5s`, connector operation `30s`, LLM request
-  `120s`.
+  `120s` (Wave P7 runtime default `180s` via `PEMO_HTTP_TIMEOUT_MS`, bounded
+  `[5000, 600000]`; `pemo-runner` sends `stream: true` by default).
 - Artifacts: max `1 MiB` each, `16 MiB` per job; stored in PostgreSQL only.
 - Retention: jobs/steps/actions/connector_runs `90 days`; artifacts `30 days`;
   facts `30 days` after `missing_since`.
@@ -82,9 +83,11 @@ their native error shapes from `docs/contracts/mock-wire.md`.
   "max_cost_usd": 2.0, "deadline_sec": 900 }`.
 - Quotas: max active jobs `8`; max active jobs per recipe `4`; max concurrent
   HTTP calls per connector `8`.
-- Local acceptance runner sandbox memory limit: `384 MiB`. Fixture
-  verification commands must fit this limit; Java fixture unit tests verify
-  with `javac` + `java`, not a Gradle daemon.
+- Local acceptance runner sandbox memory limit: `384 MiB` for lightweight
+  recipes (`llm-docs`, Python fixture); Java/Gradle verification recipes
+  (`unit-tests-java`, `svace-trivy-java`, `jira-backlog`, or explicit Gradle
+  `verify_cmd`) allocate `1 GiB` request / `2 GiB` limit (`500m / 2` CPU)
+  per `TZ.md` §5 and §16 `FR-PG-08`.
 - Performance starting targets (measure and record): orchestrator dispatch
   P95 <= `5 s` on local kind/k3d; runner cold start P95 <= `2 s` excluding image
   pull; step journal write P95 <= `200 ms`; Compose total <= `0.5 vCPU / 512 MiB`;

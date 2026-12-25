@@ -337,3 +337,64 @@ functional, isolation, or budget invariant:
   recreating `RuntimeClass/pemo-sandbox` with `handler: runc` is officially
   accepted while keeping `runtimeClassName: pemo-sandbox` and full pod
   hardening enforced.
+
+## 16. Production Java/Gradle repository readiness — Wave P7 (2026-12-25)
+
+Appended specification for connecting PeMo out of the box to real multi-module
+Java/Gradle repositories and real GitLab API v4 instances without weakening
+any §1–§15 requirement, isolation boundary, or request budget (`NFR-RW-01`).
+
+- FR-PG-01. `connector-llm` and `pemo-runner` HTTP clients MUST apply an
+  explicit `ClientTimeout` of at least `120 s` (default `180 s`, configurable
+  via `PEMO_HTTP_TIMEOUT_MS` within `[5000, 600000]`), and `pemo-runner` MUST
+  request SSE streaming (`stream: true`) by default on LLM completions
+  (overridable via `PEMO_LLM_STREAM`).
+- FR-PG-02. `connector-llm` MUST calculate completion cost from separate
+  `prompt_tokens` and `completion_tokens` rates (`PEMO_LLM_INPUT_COST_PER_1M`,
+  `PEMO_LLM_OUTPUT_COST_PER_1M`, with realistic model-aware defaults instead
+  of a flat `$0.00001/token` constant), expose `prompt_tokens` and
+  `completion_tokens` in `WireLlmResp`/`LlmCompletion`, and reject negative
+  pricing configurations with `400 invalid_pricing_config`.
+- FR-PG-03. Orchestrator `complete_job` MUST clear stale `error_code`,
+  `error_message`, and `retryable` fields on terminal success (`completed`,
+  `noop`, `awaiting_review`, `stale_base`) so prior attempt errors do not
+  persist after recovery.
+- FR-PG-04. Repository path layout, branch, test output prefix, and
+  verification command MUST be configurable per job via `TargetSpec`
+  (`default_branch`, `source_paths`, `output_paths`, `test_prefix`,
+  `verify_cmd`) and optional runner env fallbacks, replacing hardcoded
+  `src/**`, `main`, and fixture class names in `llm-docs` and `unit-tests`.
+  Invalid paths (`..`, leading `/`) or shell metacharacters in `verify_cmd`
+  MUST be rejected with `400`.
+- FR-PG-05. `connector-gitlab` MUST support standard GitLab API v4 mode
+  (`PEMO_GITLAB_API_MODE=v4`) using `/repository/branches/{ref}`, paginated
+  `/repository/tree?recursive=true`, `/repository/compare`, and
+  `/repository/archive.tar.gz` (pure in-process gzip+tar extraction with size
+  and traversal guards), attaching unified `git diff` to `DeltaFile.diff`
+  while preserving `gitlab_get_file = 0` (`NFR-RW-01`) and backward-compatible
+  `mock` mode.
+- FR-PG-06. `pemo-runner` unit-test verification MUST support running a
+  configured build/verification command (e.g. `./gradlew checkstyleMain test
+  jacocoTestReport --no-daemon`) directly via argv without shell injection,
+  classify compile (`java_compile_failed`), Checkstyle (`checkstyle_failed`,
+  optional strict `checkstyle_test_failed`), and test failures
+  (`tests_failed_pristine`), parse `jacoco.xml` coverage counters, and leave
+  any workspace overlay clean on exit.
+- FR-PG-07. `unit-tests` MUST implement a bounded in-job repair loop (default
+  up to `2` repair rounds, clamped `[0, 2]`, strictly within job `max_turns`,
+  `max_tokens`, and `max_cost_usd` budgets) whose step names and `input_hash`
+  include the repair round and error digest, feeding compiler/Checkstyle/test
+  diagnostics back to the LLM instead of replaying a cached broken step. If
+  repairs or budget are exhausted, the job MUST fail with `retryable=false`
+  and perform `0` commits and `0` MRs.
+- FR-PG-08. Kubernetes Job specs for Java/Gradle verification recipes MUST
+  allocate at least `2 GiB` memory limit (`1 GiB` request, `500m / 2` CPU)
+  consistent with §5, while lightweight recipes keep `128 MiB / 384 MiB`.
+- NFR-PG-01. Zero private service names, internal URLs, package paths, or
+  provider credentials may enter the public PeMo repository, logs, or PG rows.
+- NFR-PG-02. All existing Wave P0–P6 tests, compile-time `caps: []` and
+  sealed verification gates (`verify_p0_gates.blood`), `blood lint` (0
+  warnings), and `NFR-RW-01` request budgets MUST remain green.
+- NFR-PG-03. Every Wave P7 capability MUST be verified by bad-path-first
+  automated tests and an isolated live field pilot using unmodified release
+  binaries (`pemo-orchestrator`, `pemo-connector`, `pemo-runner`).

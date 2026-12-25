@@ -33,17 +33,22 @@ struct VerifyOutput {
     file_count: u64
 }
 
-fn build_real_source_prompt(ctx: pemo_runner_sdk.RunnerJobContext, analyzed: AnalyzeOutput) -> str {
-    let prompt = "Update documentation under docs/llm/ for service ${ctx.target.service} (language: ${ctx.target.language}).\n"
-    prompt.push("Return strict JSON matching {\"files\":[{\"path\":\"docs/llm/overview.md\",\"content\":\"# ...\"}],\"summary\":\"...\"}.\n")
-    prompt.push("Only modify files under docs/llm/. Start each markdown file with a '# ' heading and at least 20 characters of concrete documentation based on the source code below. Do not wrap JSON in markdown fences.\nChanged source files:\n")
+fn build_real_source_prompt(ctx: pemo_runner_sdk.RunnerJobContext, analyzed: AnalyzeOutput, out_prefix: str) -> str {
+    let prompt = "Update documentation under $out_prefix for service ${ctx.target.service} (language: ${ctx.target.language}, branch: ${pemo_core.effective_branch(ctx.target)}).\n"
+    prompt.push("Return strict JSON matching {\"files\":[{\"path\":\"${out_prefix}overview.md\",\"content\":\"# ...\"}],\"summary\":\"...\"}.\n")
+    prompt.push("Only modify files under $out_prefix. Start each markdown file with a '# ' heading, structure with clear subsections and bullet lists, and ground every detail in the source code and diffs below (at least 20 characters). Do not wrap JSON in markdown fences.\nChanged source files:\n")
     for f in analyzed.files {
         prompt.push("\n--- FILE: ${f.path} (${f.change_kind}) ---\n")
+        if !f.diff.trim().is_empty() {
+            prompt.push("--- UNIFIED GIT DIFF ---\n")
+            prompt.push(f.diff)
+            prompt.push("\n--- FULL CONTENT ---\n")
+        }
         prompt.push(f.content)
         prompt.push("\n")
     }
     if !analyzed.existing.is_empty() {
-        prompt.push("\nExisting docs/llm files:\n")
+        prompt.push("\nExisting documentation files:\n")
         for ef in analyzed.existing {
             prompt.push("\n--- EXISTING: ${ef.path} ---\n")
             prompt.push(ef.content)
@@ -56,6 +61,7 @@ fn build_real_source_prompt(ctx: pemo_runner_sdk.RunnerJobContext, analyzed: Ana
 /// Pure, isolated llm-docs recipe (`caps: []`!).
 /// Steps: analyze -> generate -> verify -> publish.
 /// - Zero per-file reads (1 batch get_delta).
+/// - Configurable multi-module source_paths, output_paths, and default_branch from TargetSpec (FR-PG-04).
 /// - Real source content in prompt (zero fixture markers).
 /// - Unbypassable compile-time verification gate (`VerifiedDocsPlan`) before publish (`FR-R-13`).
 /// - Durable resume: completed steps with matching input_hash are not replayed.
@@ -72,6 +78,11 @@ pub fn execute(
     let ctx = pemo_runner_sdk.OrchestratorSvc.get_context()?
     pemo_runner_sdk.OrchestratorSvc.heartbeat()?
 
+    let eff_branch = pemo_core.effective_branch(ctx.target)
+    let eff_src = pemo_core.effective_source_paths(ctx.target, source_paths)
+    let eff_out = pemo_core.effective_output_paths(ctx.target, output_paths)
+    let out_prefix = pemo_core.prefix_from_glob(eff_out, "docs/llm/")
+
     // Step 1: analyze (1 batch get_delta, 0 get_file).
     let analyze_in_hash = pemo_core.sha256_hex("analyze:${ctx.target.project_id}:${ctx.input_version}:$since_version")
     let analyzed = if pemo_runner_sdk.find_completed_step(ctx.steps, "analyze", analyze_in_hash)? is .Some(saved) {
@@ -81,11 +92,11 @@ pub fn execute(
     } else {
         let delta = pemo_runner_sdk.GitLabSvc.get_delta(
             ctx.target.project_id,
-            "main",
+            eff_branch,
             since_version,
-            source_paths,
-            output_paths,
-            output_paths,
+            eff_src,
+            eff_out,
+            eff_out,
         )?
         let out = AnalyzeOutput {
             base_sha: delta.base_sha
@@ -121,7 +132,7 @@ pub fn execute(
             std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid saved generate step")
         }
     } else {
-        let prompt = build_real_source_prompt(ctx, analyzed)
+        let prompt = build_real_source_prompt(ctx, analyzed, out_prefix)
         let completion = pemo_runner_sdk.LlmSvc.chat(
             "You are a concise technical documentation generator. Emit valid JSON only.",
             prompt,
@@ -149,7 +160,7 @@ pub fn execute(
 
     // Step 3: verify (unbypassable compile-time gate; produces sealed VerifiedDocsPlan).
     let ver_in_hash = pemo_core.sha256_hex("verify:${std.json.encode(generated.patch)}")
-    let verified_plan = pemo_runner_sdk.verify_docs_plan(generated.patch, analyzed.files, analyzed.existing)?
+    let verified_plan = pemo_runner_sdk.verify_docs_plan(generated.patch, analyzed.files, analyzed.existing, out_prefix)?
     if pemo_runner_sdk.find_completed_step(ctx.steps, "verify", ver_in_hash)? is .None {
         let ver_out = VerifyOutput {
             proof: verified_plan.proof()

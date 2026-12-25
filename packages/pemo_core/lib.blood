@@ -75,6 +75,11 @@ pub struct TargetSpec {
     pub project_id: u64
     pub service: str
     pub language: str = "python"
+    pub default_branch: str = "main"
+    pub source_paths: str = ""
+    pub output_paths: str = ""
+    pub test_prefix: str = ""
+    pub verify_cmd: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -106,6 +111,7 @@ pub struct DeltaFile {
     pub content: str
     pub change_kind: str
     pub last_commit_id: str
+    pub diff: str = ""
 }
 
 @derive(std.Json, Eq, Show)

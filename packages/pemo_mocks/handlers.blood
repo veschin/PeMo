@@ -35,6 +35,7 @@ struct AdminFileEditReq {
     action: str = "update"
     file_path: str
     content: str = ""
+    branch: str = "main"
 }
 
 @derive(std.Json, Eq, Show)
@@ -228,13 +229,85 @@ fn handle_gitlab(mut s: MockState, method: http.Method, path: str, query: str, b
         // GET /api/v4/projects/{id}/repository/branches/{branch}
         if segs.len() == 4 && segs[1] == "repository" && segs[2] == "branches" {
             if method != .Get { return http.Response.wrong_method("GET") }
-            let bname = segs[3].clone()
+            let bname = ""
+            std.enc.push_percent_decode_lossy(mut bname, segs[3])
             let .Some(bidx) = find_branch_idx(s.projects[pidx], bname) else {
                 return json_resp(404, r#"{"message":"404 Not Found"}"#)
             }
             let sha = s.projects[pidx].branches[bidx].sha.clone()
             let short = if sha.len() >= 7 { sha[0..7].clone() } else { sha.clone() }
             return json_resp(200, "{\"name\":\"$bname\",\"commit\":{\"id\":\"$sha\",\"short_id\":\"$short\"}}")
+        }
+
+        // GET /api/v4/projects/{id}/repository/tree (standard GitLab API v4; Wave P7 FR-PG-05)
+        if segs.len() == 3 && segs[1] == "repository" && segs[2] == "tree" {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            let ref_name = query_param(query, "ref")
+            let bname = if ref_name.is_empty() { "main" } else { ref_name }
+            let .Some(bidx) = find_branch_idx(s.projects[pidx], bname) else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let entries: Vec<str> = []
+            for f in s.projects[pidx].branches[bidx].files {
+                let blob_id = pemo_core.sha256_hex(f.content)[0..40].clone()
+                entries.push("{\"id\":\"$blob_id\",\"path\":${std.json.encode(f.path)},\"type\":\"blob\"}")
+            }
+            return json_resp(200, "[${std.text.join(entries, ",")}]")
+        }
+
+        // GET /api/v4/projects/{id}/repository/archive.tar.gz (standard GitLab API v4; Wave P7 FR-PG-05)
+        if segs.len() == 3 && segs[1] == "repository" && segs[2] == "archive.tar.gz" {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            let want_sha = query_param(query, "sha")
+            let chosen_idx: Option<u64> = for i in 0..s.projects[pidx].branches.len() {
+                if want_sha.is_empty() || s.projects[pidx].branches[i].sha == want_sha || s.projects[pidx].branches[i].name == want_sha {
+                    break .Some(i)
+                }
+            } else { .None }
+            let .Some(bidx) = chosen_idx else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let gz = pemo_core.build_tar_gz(s.projects[pidx].branches[bidx].files.clone(), "${s.projects[pidx].name}-${s.projects[pidx].branches[bidx].sha}")
+            return http.Response.bytes(200, move gz).with_content_type("application/gzip")
+        }
+
+        // GET /api/v4/projects/{id}/repository/compare (standard GitLab API v4; Wave P7 FR-PG-05)
+        if segs.len() == 3 && segs[1] == "repository" && segs[2] == "compare" {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            let from_ref = query_param(query, "from")
+            let to_ref = query_param(query, "to")
+            let to_opt: Option<Vec<pemo_core.ExistingFile>> = for b in s.projects[pidx].branches {
+                if b.name == to_ref || b.sha == to_ref { break .Some(b.files.clone()) }
+            } else { .None }
+            let .Some(to_files) = to_opt else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let from_opt: Option<Vec<pemo_core.ExistingFile>> = for b in s.projects[pidx].branches {
+                if b.name == from_ref || b.sha == from_ref { break .Some(b.files.clone()) }
+            } else { .None }
+            let from_files = match from_opt {
+                .Some(fs) => fs
+                .None => []
+            }
+            let diffs: Vec<str> = []
+            for tf in to_files {
+                let prev_opt: Option<str> = for ff in from_files {
+                    if ff.path == tf.path { break .Some(ff.content.clone()) }
+                } else { .None }
+                match prev_opt {
+                    .Some(prev_c) => {
+                        if prev_c != tf.content {
+                            let ud = "@@ -1,1 +1,1 @@\n-${prev_c.split("\n")[0]}\n+${tf.content.split("\n")[0]}\n"
+                            diffs.push("{\"old_path\":${std.json.encode(tf.path)},\"new_path\":${std.json.encode(tf.path)},\"diff\":${std.json.encode(ud)},\"new_file\":false,\"renamed_file\":false,\"deleted_file\":false}")
+                        }
+                    }
+                    .None => {
+                        let ud = "@@ -0,0 +1,1 @@\n+${tf.content.split("\n")[0]}\n"
+                        diffs.push("{\"old_path\":${std.json.encode(tf.path)},\"new_path\":${std.json.encode(tf.path)},\"diff\":${std.json.encode(ud)},\"new_file\":true,\"renamed_file\":false,\"deleted_file\":false}")
+                    }
+                }
+            }
+            return json_resp(200, "{\"diffs\":[${std.text.join(diffs, ",")}]}")
         }
 
         // GET /api/v4/projects/{id}/repository/files/{encoded_path}
@@ -991,16 +1064,25 @@ pub fn dispatch(mut s: MockState, req: http.Request) -> http.Response {
         } catch {
             std.json.Bad { .. } => return json_resp(400, r#"{"message":"400 Bad Request"}"#)
         }
+        let bname = if parsed.branch.trim().is_empty() { "main" } else { parsed.branch.trim() }
         let act = pemo_core.CommitAction { action: parsed.action, file_path: parsed.file_path, content: parsed.content }
-        let new_files = s.projects[pidx].files.clone()
-        apply_file_actions(mut new_files, [act])
+        let base_files = if find_branch_idx(s.projects[pidx], bname) is .Some(bi) {
+            s.projects[pidx].branches[bi].files.clone()
+        } else {
+            s.projects[pidx].files.clone()
+        }
+        apply_file_actions(mut base_files, [act])
         s.next_commit_seq += 1
-        let new_sha = pemo_core.sha256_hex("admin:${pid}:${s.next_commit_seq}")[0..40].clone()
-        s.projects[pidx].files = new_files.clone()
-        s.projects[pidx].head_sha = new_sha.clone()
-        if find_branch_idx(s.projects[pidx], "main") is .Some(bi) {
-            s.projects[pidx].branches[bi].files = new_files
+        let new_sha = pemo_core.sha256_hex("admin:${pid}:$bname:${s.next_commit_seq}")[0..40].clone()
+        if find_branch_idx(s.projects[pidx], bname) is .Some(bi) {
+            s.projects[pidx].branches[bi].files = base_files.clone()
             s.projects[pidx].branches[bi].sha = new_sha.clone()
+        } else {
+            s.projects[pidx].branches.push(BranchState { name: bname.clone(), sha: new_sha.clone(), files: base_files.clone() })
+        }
+        if bname == "main" {
+            s.projects[pidx].files = base_files
+            s.projects[pidx].head_sha = new_sha.clone()
         }
         return json_resp(200, "{\"ok\":true,\"head_sha\":\"$new_sha\"}")
     }

@@ -102,3 +102,106 @@ test "bad path + happy path: unit-test/fix scope, secret redaction, language rou
     assert repos.len() == 2
     assert repos[1].project_id == 103
 }
+
+test "bad path + happy path: Wave P7 T38 TargetSpec multi-module paths, branches, and verify_cmd validation (FR-PG-04)" {
+    let base = TargetSpec { key: "svc", project_id: 102, service: "svc", language: "java" }
+
+    // Bad paths: traversal, leading slash, shell injection, invalid branch, missing trailing slash on test_prefix.
+    assert (try { validate_target_spec(TargetSpec { source_paths: "../secret/**", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { output_paths: "/etc/**", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { test_prefix: "app/src/test/java", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { default_branch: "dev;rm", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { default_branch: "feat/../main", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { default_branch: "-bad", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { verify_cmd: "./gradlew test; rm -rf /", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { verify_cmd: "./gradlew test && echo pwn", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { verify_cmd: "./gradlew $(whoami)", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { verify_cmd: "./gradlew test &", ..base.clone() })? }).is_err()
+    assert (try { validate_target_spec(TargetSpec { verify_cmd: "./gradlew\ttest", ..base.clone() })? }).is_err()
+
+    // Happy path: multi-module Gradle repo config on non-main branch `dev`.
+    let mm = TargetSpec {
+        key: "multi-svc"
+        project_id: 102
+        service: "multi-svc"
+        language: "java"
+        default_branch: "dev"
+        source_paths: "app/src/main/java/**,app/src/main/resources/sql/**"
+        output_paths: "docs/llm/**"
+        test_prefix: "app/src/test/java/"
+        verify_cmd: "./gradlew checkstyleMain test jacocoTestReport --no-daemon"
+    }
+    validate_target_spec(mm.clone())?
+    assert effective_branch(mm.clone()) == "dev"
+    assert effective_source_paths(mm.clone(), "src/**") == "app/src/main/java/**,app/src/main/resources/sql/**"
+    assert effective_test_prefix(mm.clone(), "src/test/java/") == "app/src/test/java/"
+    assert prefix_from_glob("docs/llm/**", "docs/llm/") == "docs/llm/"
+    assert match_any_glob("app/src/main/java/com/example/Foo.java", mm.source_paths)
+    assert !match_any_glob("app/src/test/java/com/example/FooTest.java", mm.source_paths)
+}
+
+test "bad path + happy path: Wave P7 T39 pure Blood gzip+tar extraction, zip-bomb & traversal guards (FR-PG-05)" {
+    // Bad paths: truncated/bad gzip magic rejected; zip-bomb over max_out rejected; corrupted CRC32 rejected; tar traversal & duplicate rejected.
+    assert (try { gunzip_bounded(std.bytes.of_str("not-gzip").view_of(), 4096)? }).is_err()
+    let big_gz = build_tar_gz([ExistingFile { path: "a.txt", content: "0123456789abcdef0123456789abcdef" }], "repo")
+    assert (try { gunzip_bounded(big_gz.view_of(), 64)? }).is_err()
+    let bad_crc_gz = big_gz.clone()
+    bad_crc_gz[bad_crc_gz.len() - 8] = bad_crc_gz[bad_crc_gz.len() - 8] ^ 0xFFu8
+    assert (try { gunzip_bounded(bad_crc_gz.view_of(), 65536)? }).is_err()
+
+    let trav_gz = build_tar_gz([ExistingFile { path: "../etc/passwd", content: "root:x:0:0" }], "repo")
+    let trav_tar = gunzip_bounded(trav_gz.view_of(), 65536)?
+    assert (try { extract_tar_files(trav_tar.view_of(), 65536, true)? }).is_err()
+
+    let dup_gz = build_tar_gz([
+        ExistingFile { path: "app/src/A.java", content: "class A {}" }
+        ExistingFile { path: "app/src/A.java", content: "class A2 {}" }
+    ], "repo")
+    let dup_tar = gunzip_bounded(dup_gz.view_of(), 65536)?
+    assert (try { extract_tar_files(dup_tar.view_of(), 65536, true)? }).is_err()
+
+    // Happy path: multi-module long path (>100 chars via GNU LongLink 'L') roundtrips cleanly.
+    let long_p = "app/src/main/java/com/example/platform/service/module/domain/data/VeryLongMultiModuleDomainIdentifierClass.java"
+    let ok_gz = build_tar_gz([
+        ExistingFile { path: long_p.clone(), content: "package com.example;\nclass X {}\n" }
+        ExistingFile { path: "docs/llm/overview.md", content: "# Overview\n" }
+    ], "svc-abcdef1234")
+    let ok_tar = gunzip_bounded(ok_gz.view_of(), 65536)?
+    let extracted = extract_tar_files(ok_tar.view_of(), 65536, true)?
+    assert extracted.len() == 2
+    assert extracted[0].path == long_p
+    assert extracted[0].content.contains("class X")
+    assert extracted[1].path == "docs/llm/overview.md"
+}
+
+test "bad path + happy path: Wave P7 T40 JaCoCo XML parser, Checkstyle XML counter, and Gradle error classifier (FR-PG-06)" {
+    // Bad paths: malformed jacoco XML and missing counters fail 502 jacoco_parse_failed.
+    assert (try { parse_jacoco_xml("<not-a-report/>")? }).is_err()
+    assert (try { parse_jacoco_xml("<report name=\"app\"></report>")? }).is_err()
+    assert (try { parse_jacoco_xml("<report><counter type=\"LINE\" missed=\"abc\" covered=\"10\"/></report>")? }).is_err()
+
+    // Happy path: parses report-level counters AFTER </package>, ignoring inner package counters.
+    let xml = "<report name=\"app\"><package name=\"com/example\"><counter type=\"LINE\" missed=\"99\" covered=\"1\"/></package><counter type=\"INSTRUCTION\" missed=\"10\" covered=\"90\"/><counter type=\"BRANCH\" missed=\"4\" covered=\"16\"/><counter type=\"LINE\" missed=\"2\" covered=\"18\"/></report>"
+    let cov = parse_jacoco_xml(xml)?
+    assert cov.line_covered == 18 && cov.line_missed == 2
+    assert cov.branch_covered == 16 && cov.branch_missed == 4
+    assert cov.instruction_covered == 90 && cov.instruction_missed == 10
+    assert cov.line_pct() > 89.9 && cov.line_pct() < 90.1
+    assert cov.branch_pct() > 79.9 && cov.branch_pct() < 80.1
+
+    // Checkstyle XML error counter skips self-closing clean <file .../> and filters strictly to target generated paths.
+    let cs_xml = "<checkstyle><file name=\"/ws/app/src/test/java/CleanTest.java\"/><file name=\"/ws/app/src/test/java/OtherTest.java\"><error line=\"5\" message=\"ignore\"/></file><file name=\"/ws/app/src/test/java/NewGapTest.java\"><error line=\"12\" message=\"Line is longer than 100 characters\"/><error line=\"20\" message=\"Missing Javadoc\"/></file></checkstyle>"
+    let (clean_cnt, _) = count_checkstyle_xml_errors(cs_xml, ["app/src/test/java/CleanTest.java"])
+    assert clean_cnt == 0
+    let (cnt, diag) = count_checkstyle_xml_errors(cs_xml, ["app/src/test/java/NewGapTest.java"])
+    assert cnt == 2
+    assert diag.contains("Line is longer than 100")
+
+    // Gradle error classifier: passing checkstyleMain UP-TO-DATE + Gradle FAILURE footer must NEVER mask compileTestJava or test!
+    let (c1, _) = classify_gradle_failure("> Task :app:checkstyleMain FAILED\nExecution failed for task ':app:checkstyleMain'.\nCheckstyle rule violations were found.")
+    assert c1 == "checkstyle_failed"
+    let (c2, _) = classify_gradle_failure("> Task :app:checkstyleMain UP-TO-DATE\n> Task :app:compileTestJava FAILED\nExecution failed for task ':app:compileTestJava'.\nFooTest.java:10: error: cannot find symbol")
+    assert c2 == "java_compile_failed"
+    let (c3, _) = classify_gradle_failure("> Task :app:checkstyleMain UP-TO-DATE\n> Task :app:compileJava UP-TO-DATE\n> Task :app:compileTestJava UP-TO-DATE\n> Task :app:test FAILED\nExecution failed for task ':app:test'.\nThere were failing tests.")
+    assert c3 == "tests_failed_pristine"
+}

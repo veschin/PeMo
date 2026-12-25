@@ -1,0 +1,280 @@
+namespace pemo_connector
+
+// Standard GitLab API v4 adapter (Wave P7 FR-PG-05):
+// Uses standard GitLab v4 endpoints (`/repository/branches`, paginated `/repository/tree`,
+// `/repository/compare`, `/repository/archive.tar.gz`) with ZERO per-file `get_file` calls
+// (`NFR-RW-01`) and pure in-process gzip+tar extraction (`FROM scratch` compatible).
+
+pub const MAX_GITLAB_TREE_PAGES: u64 = 100
+
+@derive(std.Json, Eq, Show)
+struct GitLabTreeEntry {
+    id: str
+    path: str
+    r#type: str = "blob"
+}
+
+@derive(std.Json, Eq, Show)
+struct GitLabCompareDiff {
+    old_path: str = ""
+    new_path: str = ""
+    diff: str = ""
+    new_file: bool = false
+    renamed_file: bool = false
+    deleted_file: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+struct GitLabCompareResp {
+    diffs: Vec<GitLabCompareDiff> = []
+}
+
+fn send_bytes_with_backoff(host: str, method: http.Method, target: str, token: str, max_attempts: u64 = 3) -> (u16, Vec<u8>) needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let attempt: u64 = 0
+    while attempt < max_attempts {
+        attempt += 1
+        let (st, raw) = UpstreamHttp.send_bytes(host, method, target, token, "", "")?
+        if is_retryable_status(st) && attempt < max_attempts {
+            continue
+        }
+        return (st, raw)
+    }
+    fail pemo_core.PemoError.make(503, "upstream_unavailable", "upstream archive retries exhausted", true, 1000)
+}
+
+fn check_gitlab_v4_status(st: u16, body: str) -> () fails { pemo_core.PemoError } {
+    if st == 404 { fail pemo_core.PemoError.make(404, "not_found", "GitLab project, ref, or compare range not found") }
+    if st == 401 || st == 403 { fail pemo_core.PemoError.make(st, "upstream_auth_failed", "GitLab auth rejected") }
+    if st != 200 { fail pemo_core.PemoError.make(st, "upstream_error", body, st >= 500 || st == 429, 1000) }
+}
+
+fn fetch_v4_branch_sha(token: str, project_id: u64, ref_name: str) -> str needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let target = "/api/v4/projects/$project_id/repository/branches/${enc_q(ref_name)}"
+    let (st, body) = send_with_backoff("mock-gitlab", .Get, target, token, "", "")?
+    check_gitlab_v4_status(st, body)?
+    let br = try { std.json.decode<BranchResp>(body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid GitLab v4 branch JSON")
+    }
+    if br.commit.id.trim().is_empty() {
+        fail pemo_core.PemoError.make(502, "upstream_response_invalid", "GitLab v4 branch missing commit.id")
+    }
+    br.commit.id
+}
+
+fn fetch_v4_archive_files(token: str, project_id: u64, sha: str, max_bytes: u64) -> Vec<pemo_core.ExistingFile> needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let target = "/api/v4/projects/$project_id/repository/archive.tar.gz?sha=${enc_q(sha)}"
+    let (st, gz_bytes) = send_bytes_with_backoff("mock-gitlab", .Get, target, token)?
+    if st != 200 {
+        check_gitlab_v4_status(st, std.text.from_utf8_lossy(gz_bytes.view_of()))?
+    }
+    if gz_bytes.len() > max_bytes {
+        fail pemo_core.PemoError.make(422, "snapshot_limit_exceeded", "GitLab archive.tar.gz exceeds max bytes ($max_bytes)")
+    }
+    let inflate_cap = if max_bytes <= 16_777_216 { max_bytes * 4 } else { 67_108_864u64 }
+    let tar_bytes = pemo_core.gunzip_bounded(gz_bytes.view_of(), inflate_cap)?
+    pemo_core.extract_tar_files(tar_bytes.view_of(), max_bytes, true)?
+}
+
+/// GitLab API v4 `get_source_version`: 1 `/branches/{ref}` + paginated `/tree?recursive=true` (`0` `get_file` calls!).
+pub fn gitlab_v4_get_source_version(
+    token: str,
+    project_id: u64,
+    ref_name: str,
+    paths: str,
+    exclude: str,
+) -> pemo_core.SourceVersionResponse needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let base_sha = fetch_v4_branch_sha(token, project_id, ref_name)?
+    let entries: Vec<str> = []
+    let page: u64 = 1
+    let completed_tree = false
+    while page <= MAX_GITLAB_TREE_PAGES {
+        let target = "/api/v4/projects/$project_id/repository/tree?ref=${enc_q(ref_name)}&recursive=true&per_page=100&page=$page"
+        let (st, body) = send_with_backoff("mock-gitlab", .Get, target, token, "", "")?
+        check_gitlab_v4_status(st, body)?
+        let items = try { std.json.decode<Vec<GitLabTreeEntry>>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid GitLab v4 tree JSON")
+        }
+        for it in items {
+            if it.r#type != "blob" { continue }
+            if it.path.contains("..") || it.path.starts_with("/") {
+                fail pemo_core.PemoError.make(502, "upstream_response_invalid", "unsafe path in GitLab v4 tree: ${it.path}")
+            }
+            let inc = if paths.trim().is_empty() { true } else { pemo_core.match_any_glob(it.path, paths) }
+            let exc = pemo_core.match_any_glob(it.path, exclude)
+            if inc && !exc {
+                entries.push("${it.path}:${it.id}")
+            }
+        }
+        if items.len() < 100 {
+            completed_tree = true
+            break
+        }
+        page += 1
+    }
+    if !completed_tree {
+        fail pemo_core.PemoError.make(422, "tree_pagination_limit_exceeded", "GitLab repository tree exceeded $MAX_GITLAB_TREE_PAGES pages (10000 entries)")
+    }
+    entries.sort()
+    let sv = pemo_core.sha256_hex("git-tree-v4\n${std.text.join(entries, "\n")}")
+    pemo_core.SourceVersionResponse {
+        r#ref: ref_name.clone()
+        base_sha
+        source_version: sv
+    }
+}
+
+/// GitLab API v4 `get_snapshot`: 1 `/branches/{ref}` + 1 `/archive.tar.gz` (`0` `get_file` calls!).
+pub fn gitlab_v4_get_snapshot(
+    token: str,
+    project_id: u64,
+    ref_name: str,
+    paths: str,
+    exclude: str,
+    max_bytes: u64 = MAX_SNAPSHOT_BYTES,
+) -> pemo_core.SnapshotResponse needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let base_sha = fetch_v4_branch_sha(token, project_id, ref_name)?
+    let all_files = fetch_v4_archive_files(token, project_id, base_sha, max_bytes)?
+    let out: Vec<pemo_core.SnapshotFile> = []
+    for f in all_files {
+        let inc = if paths.trim().is_empty() { true } else { pemo_core.match_any_glob(f.path, paths) }
+        let exc = pemo_core.match_any_glob(f.path, exclude)
+        if inc && !exc {
+            out.push(pemo_core.SnapshotFile {
+                path: f.path.clone()
+                file_path: f.path.clone()
+                content: f.content.clone()
+                last_commit_id: base_sha.clone()
+                r#ref: ref_name.clone()
+            })
+        }
+    }
+    pemo_core.SnapshotResponse {
+        r#ref: ref_name.clone()
+        base_sha
+        files: out
+    }
+}
+
+fn find_archive_content(files: Vec<pemo_core.ExistingFile>, path: str) -> str {
+    for f in files {
+        if f.path == path { return f.content.clone() }
+    }
+    ""
+}
+
+/// GitLab API v4 `get_delta`:
+/// - Uses `/branches` + `/tree` for Git-native `source_version`.
+/// - When `since` is set, calls `/repository/compare?from={since}&to={base_sha}` for REAL unified `git diff`.
+/// - Docs-only compare produces `files: []` with `0` archive downloads (`noop`).
+/// - Fetches at most ONE `/archive.tar.gz?sha={base_sha}` (`0` `get_file` calls!).
+pub fn gitlab_v4_get_delta(
+    token: str,
+    project_id: u64,
+    ref_name: str,
+    since: str,
+    paths: str,
+    exclude: str,
+    existing: str,
+    max_bytes: u64 = MAX_SNAPSHOT_BYTES,
+) -> pemo_core.DeltaResponse needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let sv = gitlab_v4_get_source_version(token, project_id, ref_name, paths, exclude)?
+    if !since.trim().is_empty() && (since == sv.source_version || since == sv.base_sha) {
+        return pemo_core.DeltaResponse {
+            r#ref: ref_name.clone()
+            base_sha: sv.base_sha
+            source_version: sv.source_version
+            files: []
+            existing: []
+        }
+    }
+
+    if !since.trim().is_empty() {
+        let cmp_target = "/api/v4/projects/$project_id/repository/compare?from=${enc_q(since)}&to=${enc_q(sv.base_sha)}"
+        let (st, body) = send_with_backoff("mock-gitlab", .Get, cmp_target, token, "", "")?
+        check_gitlab_v4_status(st, body)?
+        let cmp = try { std.json.decode<GitLabCompareResp>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid GitLab v4 compare JSON")
+        }
+        let matched: Vec<GitLabCompareDiff> = []
+        for d in cmp.diffs {
+            let eff_path = if d.deleted_file && !d.old_path.is_empty() { d.old_path.clone() } else { d.new_path.clone() }
+            if eff_path.is_empty() { continue }
+            if eff_path.contains("..") || eff_path.starts_with("/") || d.old_path.contains("..") || d.old_path.starts_with("/") {
+                fail pemo_core.PemoError.make(502, "upstream_response_invalid", "unsafe path in GitLab v4 compare: $eff_path")
+            }
+            let inc_new = (if paths.trim().is_empty() { true } else { pemo_core.match_any_glob(eff_path, paths) }) && !pemo_core.match_any_glob(eff_path, exclude)
+            let inc_old = d.renamed_file && !d.old_path.is_empty() && (if paths.trim().is_empty() { true } else { pemo_core.match_any_glob(d.old_path, paths) }) && !pemo_core.match_any_glob(d.old_path, exclude)
+            if inc_new || inc_old {
+                matched.push(d.clone())
+            }
+        }
+        if matched.is_empty() {
+            return pemo_core.DeltaResponse {
+                r#ref: ref_name.clone()
+                base_sha: sv.base_sha
+                source_version: sv.source_version
+                files: []
+                existing: []
+            }
+        }
+        let archive_files = fetch_v4_archive_files(token, project_id, sv.base_sha, max_bytes)?
+        let delta_files: Vec<pemo_core.DeltaFile> = []
+        for d in matched {
+            let eff_path = if d.deleted_file && !d.old_path.is_empty() { d.old_path.clone() } else { d.new_path.clone() }
+            let kind = if d.deleted_file { "deleted" } else if d.new_file { "new" } else if d.renamed_file { "renamed" } else { "changed" }
+            let content = if d.deleted_file { "" } else { find_archive_content(archive_files.clone(), eff_path) }
+            delta_files.push(pemo_core.DeltaFile {
+                path: eff_path.clone()
+                file_path: eff_path
+                content
+                change_kind: kind
+                last_commit_id: sv.base_sha.clone()
+                diff: d.diff.clone()
+            })
+        }
+        let existing_files: Vec<pemo_core.ExistingFile> = []
+        if !existing.trim().is_empty() {
+            for af in archive_files {
+                if pemo_core.match_any_glob(af.path, existing) {
+                    existing_files.push(af.clone())
+                }
+            }
+        }
+        return pemo_core.DeltaResponse {
+            r#ref: ref_name.clone()
+            base_sha: sv.base_sha
+            source_version: sv.source_version
+            files: delta_files
+            existing: existing_files
+        }
+    }
+
+    // Initial full delta (since == ""): 1 batch archive fetch (`0` get_file calls).
+    let archive_files = fetch_v4_archive_files(token, project_id, sv.base_sha, max_bytes)?
+    let delta_files: Vec<pemo_core.DeltaFile> = []
+    let existing_files: Vec<pemo_core.ExistingFile> = []
+    for af in archive_files {
+        if !existing.trim().is_empty() && pemo_core.match_any_glob(af.path, existing) {
+            existing_files.push(af.clone())
+        }
+        let inc = if paths.trim().is_empty() { true } else { pemo_core.match_any_glob(af.path, paths) }
+        let exc = pemo_core.match_any_glob(af.path, exclude)
+        if inc && !exc {
+            delta_files.push(pemo_core.DeltaFile {
+                path: af.path.clone()
+                file_path: af.path.clone()
+                content: af.content.clone()
+                change_kind: "new"
+                last_commit_id: sv.base_sha.clone()
+                diff: ""
+            })
+        }
+    }
+    pemo_core.DeltaResponse {
+        r#ref: ref_name.clone()
+        base_sha: sv.base_sha
+        source_version: sv.source_version
+        files: delta_files
+        existing: existing_files
+    }
+}

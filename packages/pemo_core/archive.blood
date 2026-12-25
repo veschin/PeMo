@@ -1,0 +1,317 @@
+namespace pemo_core
+
+// Pure (caps: []) RFC 1952 gzip + POSIX/USTAR/PAX/GNU-LongLink tar archive utilities
+// for GitLab API v4 `/repository/archive.tar.gz` (Wave P7 FR-PG-05).
+
+/// Standard IEEE 802.3 CRC-32 for RFC 1952 gzip trailers.
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+/// Decompresses an RFC 1952 gzip stream with strict output size cap (zip-bomb guard).
+pub fn gunzip_bounded(gz: [u8], max_out: u64) -> Vec<u8> fails { PemoError } {
+    if gz.len < 18 {
+        fail PemoError.make(502, "upstream_response_invalid", "truncated gzip archive")
+    }
+    if gz[0] != 0x1Fu8 || gz[1] != 0x8Bu8 || gz[2] != 8u8 {
+        fail PemoError.make(502, "upstream_response_invalid", "invalid gzip magic or compression method")
+    }
+    let flg = gz[3]
+    let pos: u64 = 10
+    // FEXTRA
+    if (flg & 0x04u8) != 0u8 {
+        if pos + 2 > gz.len { fail PemoError.make(502, "upstream_response_invalid", "truncated gzip FEXTRA") }
+        let xlen = gz[pos].to_u64() | (gz[pos + 1].to_u64() << 8)
+        pos += 2 + xlen
+    }
+    // FNAME
+    if (flg & 0x08u8) != 0u8 {
+        while pos < gz.len && gz[pos] != 0u8 { pos += 1 }
+        pos += 1
+    }
+    // FCOMMENT
+    if (flg & 0x10u8) != 0u8 {
+        while pos < gz.len && gz[pos] != 0u8 { pos += 1 }
+        pos += 1
+    }
+    // FHCRC
+    if (flg & 0x02u8) != 0u8 {
+        pos += 2
+    }
+    if pos + 8 > gz.len {
+        fail PemoError.make(502, "upstream_response_invalid", "truncated gzip header")
+    }
+    let deflate_slice = gz[pos..(gz.len - 8)]
+    let out = try {
+        std.compress.deflate.inflate_raw(deflate_slice, max_out)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail PemoError.make(422, "snapshot_limit_exceeded", "decompressed archive exceeds size cap ($max_out bytes)")
+        _ => fail PemoError.make(502, "upstream_response_invalid", "failed to inflate gzip archive")
+    }
+    // Verify RFC 1952 trailer CRC32 + ISIZE.
+    let tr = gz.len - 8
+    let want_crc = gz[tr].to_u32()
+        | (gz[tr + 1].to_u32() << 8)
+        | (gz[tr + 2].to_u32() << 16)
+        | (gz[tr + 3].to_u32() << 24)
+    let want_isize = gz[tr + 4].to_u32()
+        | (gz[tr + 5].to_u32() << 8)
+        | (gz[tr + 6].to_u32() << 16)
+        | (gz[tr + 7].to_u32() << 24)
+    let got_crc = crc32_ieee(out.view_of())
+    let got_isize = (out.len() & 0xFFFF_FFFFu64).to_u32()
+    if got_crc != want_crc || got_isize != want_isize {
+        fail PemoError.make(502, "upstream_response_invalid", "gzip trailer CRC32/ISIZE checksum mismatch")
+    }
+    out
+}
+
+/// Compresses raw bytes into a valid RFC 1952 gzip stream.
+pub fn gzip_bytes(raw: [u8]) -> Vec<u8> {
+    let deflated = std.compress.deflate.deflate(raw)
+    let out: Vec<u8> = Vec.with_capacity(deflated.len() + 18)
+    // Minimal 10-byte RFC 1952 header
+    out.push(0x1Fu8)
+    out.push(0x8Bu8)
+    out.push(8u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0xFFu8)
+    for b in deflated { out.push(b) }
+    push_u32_le(mut out, crc32_ieee(raw))
+    push_u32_le(mut out, (raw.len & 0xFFFF_FFFFu64).to_u32())
+    out
+}
+
+fn read_cstr(block: [u8], start: u64, max_len: u64) -> str {
+    let end = start
+    let limit = start + max_len
+    while end < limit && end < block.len && block[end] != 0u8 {
+        end += 1
+    }
+    std.text.from_utf8_lossy(block[start..end])
+}
+
+fn parse_tar_octal(block: [u8], start: u64, len: u64) -> u64 fails { PemoError } {
+    let s = read_cstr(block, start, len).trim()
+    if s.is_empty() { return 0u64 }
+    let val: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '7' {
+            fail PemoError.make(502, "upstream_response_invalid", "invalid octal size in tar header: $s")
+        }
+        val = (val << 3) | (b - '0').to_u64()
+    }
+    val
+}
+
+fn is_zero_block(block: [u8]) -> bool {
+    for b in block {
+        if b != 0u8 { return false }
+    }
+    true
+}
+
+fn parse_pax_path(pax_data: str) -> Option<str> {
+    for line in pax_data.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let sp = try { trimmed.find(" ")? } catch { std.NotFound {} => continue }
+        let kv = trimmed[(sp + 1)..trimmed.len()].clone()
+        if kv.starts_with("path=") {
+            return .Some(kv[5..kv.len()].clone())
+        }
+    }
+    .None
+}
+
+fn strip_archive_root(raw_path: str, strip_root: bool) -> str {
+    let p = raw_path.trim()
+    let p = if p.starts_with("./") { p[2..p.len()].clone() } else { p }
+    if !strip_root { return p }
+    let slash = try { p.find("/")? } catch { std.NotFound {} => return "" }
+    p[(slash + 1)..p.len()].clone()
+}
+
+fn validate_tar_rel_path(path: str) -> () fails { PemoError } {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("\0") {
+        fail PemoError.make(502, "upstream_response_invalid", "unsafe archive path: $path")
+    }
+    for seg in path.split("/") {
+        if seg == ".." || seg == "." || seg.is_empty() {
+            fail PemoError.make(502, "upstream_response_invalid", "path traversal in archive: $path")
+        }
+    }
+}
+
+/// Extracts regular UTF-8 files from a POSIX/USTAR/PAX/GNU-LongLink tar stream.
+/// Enforces path traversal checks, duplicate checks, and total extracted size cap.
+pub fn extract_tar_files(tar_bytes: [u8], max_total_bytes: u64, strip_top_dir: bool = true) -> Vec<ExistingFile> fails { PemoError } {
+    let files: Vec<ExistingFile> = []
+    let seen: Vec<str> = []
+    let total_bytes: u64 = 0
+    let off: u64 = 0
+    let next_long_name = ""
+    let next_pax_path = ""
+
+    while off + 512 <= tar_bytes.len {
+        let hdr = tar_bytes[off..(off + 512)]
+        off += 512
+        if is_zero_block(hdr) { break }
+
+        let size = parse_tar_octal(hdr, 124, 12)?
+        let typeflag = hdr[156]
+        if off + size > tar_bytes.len {
+            fail PemoError.make(502, "upstream_response_invalid", "truncated tar entry payload")
+        }
+        let data = tar_bytes[off..(off + size)]
+        let padded = ((size + 511) / 512) * 512
+        off += padded
+
+        // GNU LongLink ('L')
+        if typeflag == 'L' {
+            next_long_name = std.text.from_utf8_lossy(data).trim()
+            if next_long_name.ends_with("\0") {
+                next_long_name = next_long_name[0..(next_long_name.len() - 1)].clone()
+            }
+            continue
+        }
+        // PAX extended header ('x')
+        if typeflag == 'x' {
+            if parse_pax_path(std.text.from_utf8_lossy(data)) is .Some(pp) {
+                next_pax_path = pp
+            }
+            continue
+        }
+        // PAX global header ('g') or directory ('5') or symlink/etc.
+        if typeflag == 'g' || typeflag == '5' {
+            next_long_name = ""
+            next_pax_path = ""
+            continue
+        }
+        if typeflag != 0u8 && typeflag != '0' {
+            next_long_name = ""
+            next_pax_path = ""
+            continue
+        }
+
+        let raw_name = if !next_pax_path.is_empty() {
+            let p = next_pax_path.clone()
+            next_pax_path = ""
+            next_long_name = ""
+            p
+        } else if !next_long_name.is_empty() {
+            let p = next_long_name.clone()
+            next_long_name = ""
+            p
+        } else {
+            let nm = read_cstr(hdr, 0, 100)
+            let pfx = read_cstr(hdr, 345, 155)
+            if pfx.is_empty() { nm } else { "$pfx/$nm" }
+        }
+
+        // Check traversal BEFORE stripping top dir too (e.g. `../etc/passwd` or `repo/../../etc/passwd`).
+        if raw_name.contains("..") || raw_name.starts_with("/") || raw_name.contains("\\") {
+            fail PemoError.make(502, "upstream_response_invalid", "path traversal in tar archive entry: $raw_name")
+        }
+        let rel = strip_archive_root(raw_name, strip_top_dir)
+        if rel.is_empty() { continue }
+        validate_tar_rel_path(rel)?
+        if seen.contains(rel) {
+            fail PemoError.make(502, "upstream_response_invalid", "duplicate tar archive path: $rel")
+        }
+        total_bytes += size
+        if total_bytes > max_total_bytes {
+            fail PemoError.make(422, "snapshot_limit_exceeded", "extracted archive exceeds max bytes ($max_total_bytes)")
+        }
+        seen.push(rel.clone())
+        files.push(ExistingFile {
+            path: rel
+            content: std.text.from_utf8_lossy(data)
+        })
+    }
+    files
+}
+
+fn write_tar_octal(mut hdr: Vec<u8>, offset: u64, width: u64, val: u64) {
+    let digits = width - 1
+    let v = val
+    let i = digits
+    while i > 0 {
+        i -= 1
+        hdr[offset + i] = ('0' + (v & 7u64).to_u8())
+        v = v >> 3
+    }
+    hdr[offset + digits] = 0u8
+}
+
+fn write_tar_str(mut hdr: Vec<u8>, offset: u64, max_len: u64, s: str) {
+    let bs = std.bytes.of_str(s)
+    let n = if bs.len() < max_len { bs.len() } else { max_len }
+    for i in 0..n {
+        hdr[offset + i] = bs[i]
+    }
+}
+
+fn append_tar_entry(mut tar_out: Vec<u8>, full_path: str, typeflag: u8, payload: [u8]) {
+    let hdr: Vec<u8> = Vec.filled(512, 0u8)
+    write_tar_str(mut hdr, 0, 100, full_path)
+    write_tar_octal(mut hdr, 100, 8, 0o644)
+    write_tar_octal(mut hdr, 108, 8, 0)
+    write_tar_octal(mut hdr, 116, 8, 0)
+    write_tar_octal(mut hdr, 124, 12, payload.len)
+    write_tar_octal(mut hdr, 136, 12, 0)
+    for i in 148..156 { hdr[i] = ' ' }
+    hdr[156] = typeflag
+    write_tar_str(mut hdr, 257, 6, "ustar")
+    hdr[263] = '0'
+    hdr[264] = '0'
+    let cksum: u64 = 0
+    for b in hdr { cksum += b.to_u64() }
+    write_tar_octal(mut hdr, 148, 7, cksum)
+    hdr[155] = ' '
+    for b in hdr { tar_out.push(b) }
+    for b in payload { tar_out.push(b) }
+    let rem = payload.len % 512
+    if rem != 0 {
+        for _ in 0..(512 - rem) { tar_out.push(0u8) }
+    }
+}
+
+/// Builds a valid USTAR `.tar.gz` archive from files (supporting long paths via GNU LongLink 'L').
+pub fn build_tar_gz(files: Vec<ExistingFile>, root_prefix: str = "repo-head") -> Vec<u8> {
+    let tar_out: Vec<u8> = []
+    for f in files {
+        let full = if root_prefix.is_empty() { f.path.clone() } else { "$root_prefix/${f.path}" }
+        if full.len() > 99 {
+            let lname = std.bytes.of_str("$full\0")
+            append_tar_entry(mut tar_out, "././@LongLink", 'L', lname.view_of())
+        }
+        let body = std.bytes.of_str(f.content)
+        append_tar_entry(mut tar_out, full, '0', body.view_of())
+    }
+    for _ in 0..1024 { tar_out.push(0u8) }
+    gzip_bytes(tar_out.view_of())
+}

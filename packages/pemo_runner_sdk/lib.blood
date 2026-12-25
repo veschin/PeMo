@@ -18,6 +18,8 @@ pub struct RunnerJobContext {
 pub struct LlmCompletion {
     pub content: str
     pub reasoning_content: str
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
     pub total_tokens: u64
     pub cost_usd: f64
 }
@@ -80,14 +82,15 @@ pub service VerifySvc {
     fn run_repo_docs_check(patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError }
 }
 
-/// ONLY constructor for `VerifiedDocsPlan`: enforces scope (`docs/llm/**`), portable Markdown check,
-/// and repository verification command (`scripts/check_docs.py` when present) BEFORE any mutation.
+/// ONLY constructor for `VerifiedDocsPlan`: enforces scope (`allowed_prefix`, default `docs/llm/`),
+/// portable Markdown check, and repository verification command (`scripts/check_docs.py` when present) BEFORE any mutation.
 pub fn verify_docs_plan(
     patch: pemo_core.DocsPatch,
     repo_files: Vec<pemo_core.DeltaFile>,
     existing: Vec<pemo_core.ExistingFile>,
+    allowed_prefix: str = "docs/llm/",
 ) -> VerifiedDocsPlan needs { VerifySvc } fails { pemo_core.PemoError } {
-    pemo_core.validate_docs_patch(patch)?
+    pemo_core.validate_docs_patch(patch, allowed_prefix)?
     VerifySvc.run_repo_docs_check(patch, repo_files)?
 
     let existing_paths: Vec<str> = []
@@ -123,6 +126,16 @@ pub fn find_completed_step(
             if st.input_hash != input_hash {
                 fail pemo_core.PemoError.make(409, "step_input_mismatch", "saved step $step_name input_hash mismatch")
             }
+            return .Some(st.output_json.clone())
+        }
+    }
+    .None
+}
+
+/// Looks up a previously persisted failed attempt step (used for durable repair-loop resume; FR-PG-07).
+pub fn find_failed_step(steps: Vec<pemo_core.StepRecord>, step_name: str) -> Option<str> {
+    for st in steps {
+        if st.step_name == step_name && st.status == "failed" {
             return .Some(st.output_json.clone())
         }
     }

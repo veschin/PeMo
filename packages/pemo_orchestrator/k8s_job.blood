@@ -113,8 +113,19 @@ pub layer K8sApiHttp.Disabled: K8sApiHttp {
     }
 }
 
-pub fn build_runner_job_spec(job_id: str, image: str, k8s_namespace: str = "pemo", attempt_num: u64 = 1) -> K8sJobSpec {
+pub fn build_runner_job_spec(
+    job_id: str,
+    image: str,
+    k8s_namespace: str = "pemo",
+    attempt_num: u64 = 1,
+    recipe: str = "",
+    verify_cmd: str = "",
+) -> K8sJobSpec {
     let att = if attempt_num == 0 { 1u64 } else { attempt_num }
+    let is_heavy_java = recipe == "unit-tests-java"
+        || recipe == "svace-trivy-java"
+        || recipe == "jira-backlog"
+        || verify_cmd.lower().contains("gradle")
     K8sJobSpec {
         k8s_namespace: k8s_namespace.clone()
         job_name: "pemo-job-${pemo_core.short_hex8(pemo_core.sha256_hex(job_id))}-a$att"
@@ -126,10 +137,10 @@ pub fn build_runner_job_spec(job_id: str, image: str, k8s_namespace: str = "pemo
             image: image.clone()
             run_as_non_root: true
             read_only_root_fs: true
-            cpu_request: "100m"
-            cpu_limit: "500m"
-            mem_request: "128Mi"
-            mem_limit: "384Mi"
+            cpu_request: if is_heavy_java { "500m" } else { "100m" }
+            cpu_limit: if is_heavy_java { "2" } else { "500m" }
+            mem_request: if is_heavy_java { "1Gi" } else { "128Mi" }
+            mem_limit: if is_heavy_java { "2Gi" } else { "384Mi" }
             has_external_secret_env: false
             has_writable_workspace_emptydir: true
         }]
@@ -203,7 +214,8 @@ pub fn build_k8s_batch_job_json(
         env_items.push("{\"name\":\"PEMO_OTEL_EXPORTER_OTLP_ENDPOINT\",\"value\":${std.json.encode(otlp_endpoint)}}")
     }
     let env_json = "[${std.text.join(env_items, ",")}]"
-    "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"metadata\":{\"name\":${std.json.encode(spec.job_name)},\"namespace\":${std.json.encode(spec.k8s_namespace)},\"labels\":{\"pemo.io/role\":\"runner\",\"pemo.io/job-id\":${std.json.encode(job_id)},\"pemo.io/recipe\":${std.json.encode(recipe)}}},\"spec\":{\"backoffLimit\":0,\"activeDeadlineSeconds\":$active_deadline,\"ttlSecondsAfterFinished\":${spec.ttl_seconds_after_finished},\"template\":{\"metadata\":{\"labels\":{\"pemo.io/role\":\"runner\",\"pemo.io/job-id\":${std.json.encode(job_id)}}},\"spec\":{\"restartPolicy\":\"Never\",\"automountServiceAccountToken\":false,\"runtimeClassName\":${std.json.encode(spec.runtime_class_name)},\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":10001,\"runAsGroup\":10001,\"fsGroup\":10001},\"volumes\":[{\"name\":\"workspace\",\"emptyDir\":{\"sizeLimit\":\"256Mi\"}}],\"containers\":[{\"name\":${std.json.encode(c.name)},\"image\":${std.json.encode(c.image)},\"imagePullPolicy\":\"IfNotPresent\",\"args\":[\"--mode=$mode\"],\"env\":$env_json,\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":10001,\"runAsGroup\":10001,\"readOnlyRootFilesystem\":true,\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}},\"resources\":{\"requests\":{\"cpu\":${std.json.encode(c.cpu_request)},\"memory\":${std.json.encode(c.mem_request)}},\"limits\":{\"cpu\":${std.json.encode(c.cpu_limit)},\"memory\":${std.json.encode(c.mem_limit)}}},\"volumeMounts\":[{\"name\":\"workspace\",\"mountPath\":\"/workspace\"}]}]}}}}"
+    let ws_size_limit = if c.mem_limit == "2Gi" || c.mem_limit == "4Gi" { "2Gi" } else { "256Mi" }
+    "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"metadata\":{\"name\":${std.json.encode(spec.job_name)},\"namespace\":${std.json.encode(spec.k8s_namespace)},\"labels\":{\"pemo.io/role\":\"runner\",\"pemo.io/job-id\":${std.json.encode(job_id)},\"pemo.io/recipe\":${std.json.encode(recipe)}}},\"spec\":{\"backoffLimit\":0,\"activeDeadlineSeconds\":$active_deadline,\"ttlSecondsAfterFinished\":${spec.ttl_seconds_after_finished},\"template\":{\"metadata\":{\"labels\":{\"pemo.io/role\":\"runner\",\"pemo.io/job-id\":${std.json.encode(job_id)}}},\"spec\":{\"restartPolicy\":\"Never\",\"automountServiceAccountToken\":false,\"runtimeClassName\":${std.json.encode(spec.runtime_class_name)},\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":10001,\"runAsGroup\":10001,\"fsGroup\":10001},\"volumes\":[{\"name\":\"workspace\",\"emptyDir\":{\"sizeLimit\":\"$ws_size_limit\"}}],\"containers\":[{\"name\":${std.json.encode(c.name)},\"image\":${std.json.encode(c.image)},\"imagePullPolicy\":\"IfNotPresent\",\"args\":[\"--mode=$mode\"],\"env\":$env_json,\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":10001,\"runAsGroup\":10001,\"readOnlyRootFilesystem\":true,\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}},\"resources\":{\"requests\":{\"cpu\":${std.json.encode(c.cpu_request)},\"memory\":${std.json.encode(c.mem_request)}},\"limits\":{\"cpu\":${std.json.encode(c.cpu_limit)},\"memory\":${std.json.encode(c.mem_limit)}}},\"volumeMounts\":[{\"name\":\"workspace\",\"mountPath\":\"/workspace\"}]}]}}}}"
 }
 
 /// Submits a single queued PeMo job attempt to Kubernetes `batch/v1` Jobs API idempotently (FR-O-02, FR-O-06).
@@ -215,8 +227,9 @@ pub fn submit_k8s_job(
     image: str,
     deadline_sec: u64,
     attempt_num: u64 = 1,
+    verify_cmd: str = "",
 ) -> (str, bool) needs { K8sApiHttp } fails { pemo_core.PemoError } {
-    let spec = build_runner_job_spec(job_id, image, k8s_cfg.k8s_namespace, attempt_num)
+    let spec = build_runner_job_spec(job_id, image, k8s_cfg.k8s_namespace, attempt_num, recipe, verify_cmd)
     let payload = build_k8s_batch_job_json(
         spec.clone(),
         job_id,
@@ -323,6 +336,7 @@ pub fn dispatch_queued_k8s_jobs(
             continue
         }
 
+        let vcmd = target.verify_cmd.clone()
         let jtok = pemo_core.sign_job_token(
             pemo_core.JobClaims {
                 iss: pemo_core.ISSUER
@@ -335,7 +349,7 @@ pub fn dispatch_queued_k8s_jobs(
             internal_secret,
         )?
         let sub_res = try {
-            let (pod_name, existed) = submit_k8s_job(k8s_cfg, jid, jtok, recipe, image, budget.deadline_sec, next_attempt)?
+            let (pod_name, existed) = submit_k8s_job(k8s_cfg, jid, jtok, recipe, image, budget.deadline_sec, next_attempt, vcmd)?
             let _ = try {
                 conn.exec(
                     "UPDATE core.jobs SET pod_name = $2, updated_at = NOW() WHERE job_id = $1 AND status = 'queued' AND pod_name IS NULL",

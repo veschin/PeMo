@@ -135,7 +135,7 @@ pub fn llm_list_models(api_key: str) -> Vec<str> needs { UpstreamHttp } fails { 
     ids
 }
 
-/// LLM embeddings through proxy connector with API key guard and secret redaction (Task 23, FR-L-01).
+/// LLM embeddings through proxy connector with API key guard and secret redaction (Task 23, FR-L-01, FR-PG-02).
 pub fn llm_embeddings(
     api_key: str,
     model: str,
@@ -143,10 +143,16 @@ pub fn llm_embeddings(
     budget: pemo_core.Budget,
     used_tokens: u64,
     used_cost: f64,
+    pricing_override: Option<LlmPricing> = .None,
 ) -> EmbeddingsResult needs { UpstreamHttp } fails { pemo_core.PemoError } {
     if api_key.trim().is_empty() {
         fail pemo_core.PemoError.make(401, "provider_auth_missing", "LLM provider API key is missing")
     }
+    let pricing = match pricing_override {
+        .Some(p) => p
+        .None => default_pricing_for_model(model)
+    }
+    validate_llm_pricing(pricing)?
     if used_tokens >= budget.max_tokens || used_cost >= budget.max_cost_usd {
         fail pemo_core.PemoError.make(422, "budget_exceeded", "embedding budget exhausted")
     }
@@ -163,7 +169,7 @@ pub fn llm_embeddings(
     let dec = try { std.json.decode<EmbedRespWire>(resp_body)? } catch {
         std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "invalid embeddings JSON")
     }
-    let cost = dec.usage.total_tokens.to_f64() * 0.00001
+    let cost = compute_llm_cost_usd(dec.usage.prompt_tokens, 0, dec.usage.total_tokens, pricing)?
     if used_tokens + dec.usage.total_tokens > budget.max_tokens || used_cost + cost > budget.max_cost_usd {
         fail pemo_core.PemoError.make(422, "budget_exceeded", "embedding response exceeded job budget")
     }

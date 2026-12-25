@@ -30,6 +30,8 @@ struct PiRpcErrorObj {
 struct PiRpcResultObj {
     content: str = ""
     reasoning_content: str = ""
+    prompt_tokens: u64 = 0
+    completion_tokens: u64 = 0
     total_tokens: u64 = 0
     cost_usd: f64 = 0.0
 }
@@ -171,6 +173,8 @@ pub fn invoke_pi_rpc(
     pemo_runner_sdk.LlmCompletion {
         content: res_obj.content
         reasoning_content: res_obj.reasoning_content
+        prompt_tokens: res_obj.prompt_tokens
+        completion_tokens: res_obj.completion_tokens
         total_tokens: res_obj.total_tokens
         cost_usd: res_obj.cost_usd
     }

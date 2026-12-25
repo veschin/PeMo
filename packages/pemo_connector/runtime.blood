@@ -1,6 +1,35 @@
 namespace pemo_connector
 
 pub const MAX_SNAPSHOT_BYTES: u64 = 4194304
+pub const MAX_UPSTREAM_RESPONSE_BYTES: u64 = 33_554_432
+pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 180_000
+pub const MIN_HTTP_TIMEOUT_MS: u64 = 5_000
+pub const MAX_HTTP_TIMEOUT_MS: u64 = 600_000
+
+/// Parses and bounds `PEMO_HTTP_TIMEOUT_MS` (`[5_000, 600_000]`, default `180_000` ms; FR-PG-01).
+pub fn parse_http_timeout_ms(raw: str) -> u64 fails { pemo_core.PemoError } {
+    let t = raw.trim()
+    if t.is_empty() { return DEFAULT_HTTP_TIMEOUT_MS }
+    let ms = try { std.num.parse_u64(t)? } catch {
+        std.Malformed {} => fail pemo_core.PemoError.make(400, "invalid_timeout_config", "PEMO_HTTP_TIMEOUT_MS must be an integer in [5000, 600000]")
+        std.Overflow {} => fail pemo_core.PemoError.make(400, "invalid_timeout_config", "PEMO_HTTP_TIMEOUT_MS overflow")
+    }
+    if ms < MIN_HTTP_TIMEOUT_MS || ms > MAX_HTTP_TIMEOUT_MS {
+        fail pemo_core.PemoError.make(400, "invalid_timeout_config", "PEMO_HTTP_TIMEOUT_MS ($ms) outside allowed range [5000, 600000]")
+    }
+    ms
+}
+
+pub fn make_http_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let eff = if timeout_ms < MIN_HTTP_TIMEOUT_MS { DEFAULT_HTTP_TIMEOUT_MS } else { timeout_ms }
+    let conn_ms = if eff < 15_000 { eff } else { 15_000u64 }
+    http.ClientTimeout {
+        connect_ms: conn_ms
+        headers_ms: eff
+        total_ms: eff
+        idle_ms: eff
+    }
+}
 
 @derive(Eq, Show)
 pub enum ActionGate {
@@ -12,8 +41,8 @@ pub enum ActionGate {
 @derive(std.Json, Eq, Show)
 pub struct CommitResult {
     pub id: str
-    pub branch: str
-    pub actions: u64
+    pub branch: str = ""
+    pub actions: u64 = 0
 }
 
 @derive(std.Json, Eq, Show)
@@ -24,13 +53,47 @@ pub struct MrResult {
     pub state: str
     pub source_branch: str
     pub target_branch: str
-    pub sha: str
+    pub sha: str = ""
 }
 
 @derive(std.Json, Eq, Show)
 pub struct MergeResult {
     pub state: str
-    pub merged_at: str
+    pub merged_at: str = ""
+}
+
+// Nullable-safe GitLab API v4 upstream wire DTOs (live GitLab returns `"sha": null` / `"merged_at": null`).
+@derive(std.Json, Eq, Show)
+struct RawMrResp {
+    id: u64
+    iid: u64
+    web_url: str
+    state: str
+    source_branch: str
+    target_branch: str
+    sha: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+struct RawMergeResp {
+    state: str
+    merged_at: Option<str> = .None
+}
+
+priv fn raw_mr_to_result(r: RawMrResp) -> MrResult {
+    let sha_s = match r.sha {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    MrResult {
+        id: r.id
+        iid: r.iid
+        web_url: r.web_url.clone()
+        state: r.state.clone()
+        source_branch: r.source_branch.clone()
+        target_branch: r.target_branch.clone()
+        sha: sha_s
+    }
 }
 
 @derive(std.Json, Eq, Show)
@@ -196,6 +259,7 @@ pub fn fail_action(mut conn: pg.Conn, key: pemo_core.IdempotencyKey, error_code:
 /// Transport abstraction so connectors run identically against http.App (in-process mocks) and live HTTP.
 pub service UpstreamHttp {
     fn send(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError }
+    fn send_bytes(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, Vec<u8>) fails { pemo_core.PemoError }
 }
 
 priv fn resp_body_text(r: http.Response) -> str {
@@ -204,6 +268,15 @@ priv fn resp_body_text(r: http.Response) -> str {
         .Bytes(bs) => std.text.from_utf8_lossy(bs.view_of())
         .Empty => ""
         _ => ""
+    }
+}
+
+priv fn resp_body_bytes(r: http.Response) -> Vec<u8> {
+    match r.body {
+        .Text(t) => std.bytes.of_str(t)
+        .Bytes(bs) => bs.clone()
+        .Empty => []
+        _ => []
     }
 }
 
@@ -220,6 +293,18 @@ pub layer UpstreamHttp.FromApp: UpstreamHttp needs { http.App } {
         let r = http.call(method, target, hdrs, body)
         (r.status, resp_body_text(r))
     }
+
+    fn send_bytes(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, Vec<u8>) fails { pemo_core.PemoError } {
+        let hdrs = "Host: $host\r\n"
+        if !auth_token.is_empty() {
+            hdrs.push("Authorization: Bearer $auth_token\r\n")
+        }
+        if !idem_key.is_empty() {
+            hdrs.push("X-Idempotency-Key: $idem_key\r\n")
+        }
+        let r = http.call(method, target, hdrs, body)
+        (r.status, resp_body_bytes(r))
+    }
 }
 
 pub fn join_upstream_url(base_url: str, target: str) -> str {
@@ -231,35 +316,66 @@ pub fn join_upstream_url(base_url: str, target: str) -> str {
     "$base$target"
 }
 
-/// Live HTTP client layer using `http.ClientFetch`.
-/// Does NOT send a conflicting manual `Host` header (which `pkg/http` forbids);
-/// when calling loopback (`127.0.0.1` / `localhost`), sets `X-Mock-Host` for virtual-host mocks.
+priv fn send_live_http_bytes(
+    base_url: str,
+    timeout_ms: u64,
+    host: str,
+    method: http.Method,
+    target: str,
+    auth_token: str,
+    idem_key: str,
+    body: str,
+) -> (u16, Vec<u8>) needs { http.Client } fails { pemo_core.PemoError } {
+    let url = join_upstream_url(base_url, target)
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(make_http_timeout(timeout_ms))
+        .with_max_response_bytes(MAX_UPSTREAM_RESPONSE_BYTES)
+    let req = if !host.is_empty() && (base_url.contains("127.0.0.1") || base_url.contains("localhost")) {
+        try { req.with_header("X-Mock-Host", host)? } catch {
+            _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid X-Mock-Host header")
+        }
+    } else { req }
+    let req = if !auth_token.is_empty() {
+        try { req.with_header("Authorization", "Bearer $auth_token")? } catch {
+            _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid auth header")
+        }
+    } else { req }
+    let req = if !idem_key.is_empty() {
+        try { req.with_header("X-Idempotency-Key", idem_key)? } catch {
+            _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid idempotency header")
+        }
+    } else { req }
+    let req = if !body.is_empty() {
+        req.with_json_body(body)
+    } else { req }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail pemo_core.PemoError.make(503, "upstream_unreachable", "upstream HTTP call failed: $e", true, 1000)
+    }
+    let out: Vec<u8> = Vec.with_capacity(resp.body.len())
+    for b in resp.body.view_of() { out.push(b) }
+    (resp.status, out)
+}
+
+/// Live HTTP client layer using `http.ClientFetch` with explicit 180s default `ClientTimeout` (FR-PG-01).
 pub layer UpstreamHttp.FromBaseUrl(base_url: str): UpstreamHttp needs { http.Client } {
     fn send(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
-        let url = join_upstream_url(base_url, target)
-        let req = http.ClientRequest.new(method, url)
-        let req = if !host.is_empty() && (base_url.contains("127.0.0.1") || base_url.contains("localhost")) {
-            try { req.with_header("X-Mock-Host", host)? } catch {
-                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid X-Mock-Host header")
-            }
-        } else { req }
-        let req = if !auth_token.is_empty() {
-            try { req.with_header("Authorization", "Bearer $auth_token")? } catch {
-                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid auth header")
-            }
-        } else { req }
-        let req = if !idem_key.is_empty() {
-            try { req.with_header("X-Idempotency-Key", idem_key)? } catch {
-                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid idempotency header")
-            }
-        } else { req }
-        let req = if !body.is_empty() {
-            req.with_json_body(body)
-        } else { req }
-        let resp = try { http.Client.execute(req)? } catch {
-            e => fail pemo_core.PemoError.make(503, "upstream_unreachable", "upstream HTTP call failed: $e", true, 1000)
-        }
-        (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+        let (st, raw) = send_live_http_bytes(base_url, DEFAULT_HTTP_TIMEOUT_MS, host, method, target, auth_token, idem_key, body)?
+        (st, std.text.from_utf8_lossy(raw.view_of()))
+    }
+
+    fn send_bytes(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, Vec<u8>) fails { pemo_core.PemoError } {
+        send_live_http_bytes(base_url, DEFAULT_HTTP_TIMEOUT_MS, host, method, target, auth_token, idem_key, body)?
+    }
+}
+
+pub layer UpstreamHttp.FromBaseUrlWithTimeout(base_url: str, timeout_ms: u64): UpstreamHttp needs { http.Client } {
+    fn send(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let (st, raw) = send_live_http_bytes(base_url, timeout_ms, host, method, target, auth_token, idem_key, body)?
+        (st, std.text.from_utf8_lossy(raw.view_of()))
+    }
+
+    fn send_bytes(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, Vec<u8>) fails { pemo_core.PemoError } {
+        send_live_http_bytes(base_url, timeout_ms, host, method, target, auth_token, idem_key, body)?
     }
 }
 
@@ -382,8 +498,13 @@ pub fn gitlab_create_commit(
     let res = try { std.json.decode<CommitResult>(resp_body)? } catch {
         std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid commit response")
     }
-    complete_action(mut conn, key, res.id, resp_body, 1)?
-    res
+    let norm = CommitResult {
+        id: res.id
+        branch: if res.branch.is_empty() { branch.clone() } else { res.branch }
+        actions: if res.actions == 0 { actions.len() } else { res.actions }
+    }
+    complete_action(mut conn, key, norm.id, std.json.encode(norm), 1)?
+    norm
 }
 
 /// Audited, permission-checked, idempotent MR creation with crash reconciliation (FR-C-06, FR-C-07).
@@ -419,14 +540,15 @@ pub fn gitlab_create_merge_request(
             if lst_st != 200 {
                 fail pemo_core.PemoError.make(502, "reconciliation_failed", "failed to list open MRs during reconciliation", true, 1000)
             }
-            let mrs = try { std.json.decode<Vec<MrResult>>(lst_body)? } catch {
+            let raw_mrs = try { std.json.decode<Vec<RawMrResp>>(lst_body)? } catch {
                 std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid MR list JSON during reconciliation")
             }
-            for mr in mrs {
-                if mr.source_branch == source_branch {
+            for rmr in raw_mrs {
+                if rmr.source_branch == source_branch {
+                    let mr = raw_mr_to_result(rmr)
                     let enc = std.json.encode(mr)
                     complete_action(mut conn, key, "${mr.iid}", enc, 1)?
-                    return mr.clone()
+                    return mr
                 }
             }
         }
@@ -437,10 +559,11 @@ pub fn gitlab_create_merge_request(
         fail_action(mut conn, key, "gitlab_mr_failed")?
         fail pemo_core.PemoError.make(st, "gitlab_mr_failed", resp_body, st >= 500 || st == 429, 1000)
     }
-    let res = try { std.json.decode<MrResult>(resp_body)? } catch {
+    let raw_res = try { std.json.decode<RawMrResp>(resp_body)? } catch {
         std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid MR response")
     }
-    complete_action(mut conn, key, "${res.iid}", resp_body, 1)?
+    let res = raw_mr_to_result(raw_res)
+    complete_action(mut conn, key, "${res.iid}", std.json.encode(res), 1)?
     res
 }
 
@@ -468,10 +591,11 @@ pub fn gitlab_merge_mr(
         fail_action(mut conn, key, "gitlab_merge_failed")?
         fail pemo_core.PemoError.make(st, "gitlab_merge_failed", resp_body, st >= 500 || st == 429, 1000)
     }
-    let res = try { std.json.decode<MergeResult>(resp_body)? } catch {
+    let raw_res = try { std.json.decode<RawMergeResp>(resp_body)? } catch {
         std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid merge response")
     }
-    complete_action(mut conn, key, "$iid", resp_body, 1)?
+    let res = MergeResult { state: raw_res.state, merged_at: raw_res.merged_at ?? "" }
+    complete_action(mut conn, key, "$iid", std.json.encode(res), 1)?
     res
 }
 

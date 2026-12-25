@@ -108,6 +108,23 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 - [x] 25 Final TZ acceptance audit -- `tasks/25-final-acceptance-audit.md` -- G16..G20,G23,G24,G29,G30,G32,G33,G34,G35,G36 -> G25 -- all scenario files
   All waves P0–P6 (`G1..G36`, `G25`) + full TZ closure verified with observed evidence on `main`: 2 consecutive clean passes (`blood check: ok`, `28/28 passed`, `verify_p0_gates: ok`, `blood lint: 0 warnings`), real K8s API Job executor running live Pods in `k3d` (`dispatch_ms=409`, `saMount=False`, `runtimeClass=pemo-sandbox`, `ttl=600`, `gitlab_get_file=0`), 10 Linux Docker images verified in live `docker-compose` across all 6 language runners (`28.7 MiB / 512 MiB` cap), OTLP traces/metrics + hardened read-only dashboard (`401/200/405`), background scheduler + connector sync + PG TTL retention, `connector-llm` streaming/tools/images (`FR-L-02`), optional Pi RPC subprocess (`FR-R-11`), zero git/PG secret leaks, and independent auditor `VERDICT: ACCEPT`. Prior live `PEMO_REAL_LLM=1` DeepSeek run (`7dc67ea`) & local env limits documented in `docs/audit.md`.
 
+## Wave P7 -- production Java/Gradle readiness
+
+- [x] 37 HTTP timeouts (120-180s), default SSE streaming, prompt/completion billing, and retry error cleanup -- `tasks/37-timeouts-streaming-billing.md` -- G25 -> G37 -- `scenarios/p7-gradle-production.feature`
+  Bad paths: invalid timeout/pricing config (including NaN), budget breach on output tokens, stale error_code after retry, SSE truncation (`TZ.md §16 FR-PG-01..FR-PG-03; NFR-PG-01, NFR-PG-02`).
+- [x] 38 Configurable multi-module paths, branches, and verify_cmd -- `tasks/38-configurable-multimodule-paths.md` -- G37 -> G38 -- `scenarios/p7-gradle-production.feature`
+  Bad paths: path traversal in source_paths/output_paths/test_prefix, shell injection in verify_cmd, out-of-prefix test patch, non-main branch mismatch (`TZ.md §16 FR-PG-04; NFR-PG-01, NFR-PG-02`).
+- [x] 39 Real GitLab API v4 adapter with unified git diff and archive extraction -- `tasks/39-gitlab-v4-adapter.md` -- G38 -> G39 -- `scenarios/p7-gradle-production.feature`
+  Bad paths: 404 ref, 401/403 auth, malformed compare/tree JSON, tree pagination overflow, oversize archive zip-bomb, bad gzip CRC32, tar path traversal, docs-only compare noop, live GitLab v4 null sha/merged_at (`TZ.md §16 FR-PG-05; §11 NFR-RW-01`).
+- [x] 40 Gradle, Checkstyle, and JaCoCo verifier with 2 GiB Java K8s limits -- `tasks/40-gradle-checkstyle-jacoco-verifier.md` -- G38 -> G40 -- `scenarios/p7-gradle-production.feature`
+  Bad paths: unsafe verify_cmd, compile failure, checkstyleMain/checkstyleTest failure (line-scoped task matching), malformed jacoco.xml, coverage below threshold, dirty overlay workspace after fail (`TZ.md §16 FR-PG-06, FR-PG-08; NFR-PG-02`).
+- [x] 41 Bounded repair-loop replacing step-cache retry trap -- `tasks/41-bounded-repair-loop.md` -- G40 -> G41 -- `scenarios/p7-gradle-production.feature`
+  Bad paths: unfixable compile/checkstyle exhausts max_repairs and blocks MR (0 commits, 0 MRs, retryable=false), budget exhaustion halts loop, crash resume mid-repair (including >4000B error) does not replay broken round 0 or trigger 409 (`TZ.md §16 FR-PG-07; §3 FR-R-03..FR-R-06`).
+- [x] 42 Wave P7 RDD/TZ audit, independent review, and clean passes -- `tasks/42-p7-rdd-audit.md` -- G37,G38,G39,G40,G41 -> G42 -- `scenarios/p7-gradle-production.feature`
+  Independent auditor `VERDICT: ACCEPT`; 2 consecutive clean passes (`blood check: ok`, `37/37 passed`, `verify_p0_gates: ok`, `LINT_WARNINGS=0`, `PRIVATE_LEAKS=0`); 4 release binaries built (`TZ.md §16 NFR-PG-01..NFR-PG-03; §8, §11`).
+- [x] 43 Isolated field pilot verification and comparative report -- `tasks/43-field-pilot-verification.md` -- G42 -> G43 -- `scenarios/p7-gradle-production.feature`
+  Isolated live multi-module Java/Gradle pilot passed all 3 scenarios out of the box using unmodified Wave P7 binaries (`PEMO_GITLAB_API_MODE=v4`, `auto_merge=false`, `SECRET_LEAKS_FS=0`, `SECRET_LEAKS_PG=0`; `TZ.md §16 NFR-PG-01, NFR-PG-03`).
+
 ## Parallel branches
 
 - After G1: 02 and 03 may run in parallel.

@@ -10,6 +10,8 @@ pub struct ConnectorServerConfig {
     pub gitlab_token: str
     pub llm_api_key: str
     pub llm_model: str
+    pub llm_pricing: Option<LlmPricing> = .None
+    pub gitlab_api_mode: str = "mock"
 }
 
 // Operation request DTOs for POST /v1/op/{operation}.
@@ -209,36 +211,23 @@ pub fn handle_connector_request(
         let parsed = try { std.json.decode<OpLlmChatReq>(body)? } catch {
             std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed chat_completions JSON"))
         }
-        let is_plain = !parsed.stream && parsed.tools.is_empty() && parsed.images.is_empty() && parsed.response_format.is_empty()
         let res = try {
-            if is_plain {
-                llm_chat_completions(
-                    cfg.llm_api_key,
-                    cfg.llm_model,
-                    parsed.system_prompt,
-                    parsed.user_prompt,
-                    parsed.reasoning_effort,
-                    parsed.budget,
-                    parsed.used_tokens,
-                    parsed.used_cost,
-                )?
-            } else {
-                llm_chat_completions_ext(
-                    cfg.llm_api_key,
-                    cfg.llm_model,
-                    parsed.system_prompt,
-                    parsed.user_prompt,
-                    parsed.reasoning_effort,
-                    parsed.budget,
-                    parsed.used_tokens,
-                    parsed.used_cost,
-                    parsed.stream,
-                    parsed.tools,
-                    parsed.tool_choice,
-                    parsed.images,
-                    parsed.response_format,
-                )?
-            }
+            llm_chat_completions_ext(
+                cfg.llm_api_key,
+                cfg.llm_model,
+                parsed.system_prompt,
+                parsed.user_prompt,
+                parsed.reasoning_effort,
+                parsed.budget,
+                parsed.used_tokens,
+                parsed.used_cost,
+                parsed.stream,
+                parsed.tools,
+                parsed.tool_choice,
+                parsed.images,
+                parsed.response_format,
+                cfg.llm_pricing,
+            )?
         } catch { e => return conn_err_resp(e) }
         let accept = req.header("accept") ?? ""
         if parsed.stream && accept.contains("text/event-stream") {
@@ -253,7 +242,7 @@ pub fn handle_connector_request(
             std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed embeddings JSON"))
         }
         let res = try {
-            llm_embeddings(cfg.llm_api_key, cfg.llm_model, parsed.inputs, parsed.budget, parsed.used_tokens, parsed.used_cost)?
+            llm_embeddings(cfg.llm_api_key, cfg.llm_model, parsed.inputs, parsed.budget, parsed.used_tokens, parsed.used_cost, cfg.llm_pricing)?
         } catch { e => return conn_err_resp(e) }
         return http.Response.json(200, res)
     }
@@ -273,7 +262,11 @@ pub fn handle_connector_request(
         }
         try { enforce_permission(claims, parsed.project_id, "get_snapshot")? } catch { e => return conn_err_resp(e) }
         let res = try {
-            gitlab_get_snapshot(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude, parsed.max_bytes)?
+            if cfg.gitlab_api_mode == "v4" {
+                gitlab_v4_get_snapshot(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude, parsed.max_bytes)?
+            } else {
+                gitlab_get_snapshot(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude, parsed.max_bytes)?
+            }
         } catch { e => return conn_err_resp(e) }
         return http.Response.json(200, res)
     }
@@ -330,7 +323,11 @@ pub fn handle_connector_request(
         }
         try { enforce_permission(claims, parsed.project_id, "get_source_version")? } catch { e => return conn_err_resp(e) }
         let res = try {
-            gitlab_get_source_version(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude)?
+            if cfg.gitlab_api_mode == "v4" {
+                gitlab_v4_get_source_version(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude)?
+            } else {
+                gitlab_get_source_version(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude)?
+            }
         } catch { e => return conn_err_resp(e) }
         return http.Response.json(200, res)
     }
@@ -341,7 +338,11 @@ pub fn handle_connector_request(
         }
         try { enforce_permission(claims, parsed.project_id, "get_delta")? } catch { e => return conn_err_resp(e) }
         let res = try {
-            gitlab_get_delta(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.since, parsed.paths, parsed.exclude, parsed.existing)?
+            if cfg.gitlab_api_mode == "v4" {
+                gitlab_v4_get_delta(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.since, parsed.paths, parsed.exclude, parsed.existing)?
+            } else {
+                gitlab_get_delta(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.since, parsed.paths, parsed.exclude, parsed.existing)?
+            }
         } catch { e => return conn_err_resp(e) }
         return http.Response.json(200, res)
     }

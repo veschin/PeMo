@@ -1,0 +1,200 @@
+namespace pemo_core
+
+// Pure (caps: []) JaCoCo XML coverage parser, Checkstyle XML error counter,
+// and Gradle/Java verification output classifier (Wave P7 FR-PG-06).
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct JacocoSummary {
+    pub line_covered: u64 = 0
+    pub line_missed: u64 = 0
+    pub branch_covered: u64 = 0
+    pub branch_missed: u64 = 0
+    pub instruction_covered: u64 = 0
+    pub instruction_missed: u64 = 0
+}
+
+pub fn JacocoSummary.line_pct(s: JacocoSummary) -> f64 {
+    let tot = s.line_covered + s.line_missed
+    if tot == 0 { return 100.0 }
+    (s.line_covered.to_f64() * 100.0) / tot.to_f64()
+}
+
+pub fn JacocoSummary.branch_pct(s: JacocoSummary) -> f64 {
+    let tot = s.branch_covered + s.branch_missed
+    if tot == 0 { return 100.0 }
+    (s.branch_covered.to_f64() * 100.0) / tot.to_f64()
+}
+
+fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
+    let needle = "$attr=\""
+    let idx = try { tag.find(needle)? } catch { std.NotFound {} => return .None }
+    let rest = tag[(idx + needle.len())..tag.len()].clone()
+    let end = try { rest.find("\"")? } catch { std.NotFound {} => return .None }
+    .Some(rest[0..end].clone())
+}
+
+fn parse_u64_attr(tag: str, attr: str) -> u64 fails { PemoError } {
+    let .Some(raw) = extract_xml_attr(tag, attr) else {
+        fail PemoError.make(502, "jacoco_parse_failed", "missing $attr attribute in jacoco.xml counter")
+    }
+    try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed {} => fail PemoError.make(502, "jacoco_parse_failed", "invalid numeric $attr in jacoco.xml: $raw")
+        std.Overflow {} => fail PemoError.make(502, "jacoco_parse_failed", "numeric overflow for $attr in jacoco.xml")
+    }
+}
+
+/// Parses report-level `LINE`, `BRANCH`, and `INSTRUCTION` counters from a JaCoCo XML report.
+/// In JaCoCo XML, top-level `<report>` counters appear after the last `</package>` tag.
+pub fn parse_jacoco_xml(xml: str) -> JacocoSummary fails { PemoError } {
+    if !xml.contains("<report") {
+        fail PemoError.make(502, "jacoco_parse_failed", "malformed jacoco.xml: missing <report> root")
+    }
+    // Isolate report-level tail after the last `</package>` closing tag when packages exist.
+    let tail = xml.clone()
+    let search_pos: u64 = 0
+    let last_pkg_end: Option<u64> = .None
+    while search_pos < xml.len() {
+        let slice = xml[search_pos..xml.len()].clone()
+        let rel = try { slice.find("</package>")? } catch { std.NotFound {} => break }
+        let abs_end = search_pos + rel + 10
+        last_pkg_end = .Some(abs_end)
+        search_pos = abs_end
+    }
+    if last_pkg_end is .Some(pos) {
+        tail = xml[pos..xml.len()].clone()
+    }
+
+    let out = JacocoSummary {}
+    let saw_counter = false
+    let pos: u64 = 0
+    while pos < tail.len() {
+        let rem = tail[pos..tail.len()].clone()
+        let rel = try { rem.find("<counter ")? } catch { std.NotFound {} => break }
+        let start = pos + rel
+        let rest = tail[start..tail.len()].clone()
+        let end_rel = try { rest.find(">")? } catch {
+            std.NotFound {} => fail PemoError.make(502, "jacoco_parse_failed", "unterminated <counter> tag in jacoco.xml")
+        }
+        let tag = rest[0..(end_rel + 1)].clone()
+        pos = start + end_rel + 1
+
+        let ctype = extract_xml_attr(tag, "type") ?? ""
+        let missed = parse_u64_attr(tag, "missed")?
+        let covered = parse_u64_attr(tag, "covered")?
+        saw_counter = true
+        if ctype == "LINE" {
+            out.line_missed = missed
+            out.line_covered = covered
+        } else if ctype == "BRANCH" {
+            out.branch_missed = missed
+            out.branch_covered = covered
+        } else if ctype == "INSTRUCTION" {
+            out.instruction_missed = missed
+            out.instruction_covered = covered
+        }
+    }
+    if !saw_counter {
+        fail PemoError.make(502, "jacoco_parse_failed", "jacoco.xml contains no report-level <counter> elements")
+    }
+    out
+}
+
+/// Counts Checkstyle XML `<error .../>` violations belonging to any path in `target_rel_paths`
+/// and returns `(error_count, diagnostic_summary)`.
+pub fn count_checkstyle_xml_errors(xml: str, target_rel_paths: Vec<str>) -> (u64, str) {
+    let count: u64 = 0
+    let notes: Vec<str> = []
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let rem = xml[pos..xml.len()].clone()
+        let f_rel = try { rem.find("<file ")? } catch { std.NotFound {} => break }
+        let f_start = pos + f_rel
+        let after_f = xml[f_start..xml.len()].clone()
+        let gt_rel = try { after_f.find(">")? } catch { std.NotFound {} => break }
+        let file_tag = after_f[0..(gt_rel + 1)].clone()
+        let fname = extract_xml_attr(file_tag, "name") ?? ""
+        // Skip self-closing empty <file name="..."/> elements so errors from subsequent files are never misattributed.
+        if file_tag.ends_with("/>") {
+            pos = f_start + gt_rel + 1
+            continue
+        }
+        let close_rel = try { after_f.find("</file>")? } catch { std.NotFound {} => after_f.len() }
+        let block = after_f[0..close_rel].clone()
+        pos = f_start + close_rel + (if close_rel < after_f.len() { 7u64 } else { 0u64 })
+
+        let matched = if target_rel_paths.is_empty() {
+            true
+        } else {
+            for tp in target_rel_paths {
+                if fname.ends_with(tp) { break true }
+            } else { false }
+        }
+        if !matched { continue }
+
+        let epos: u64 = 0
+        while epos < block.len() {
+            let erem = block[epos..block.len()].clone()
+            let erel = try { erem.find("<error ")? } catch { std.NotFound {} => break }
+            let estart = epos + erel
+            let erest = block[estart..block.len()].clone()
+            let egt = try { erest.find(">")? } catch { std.NotFound {} => break }
+            let etag = erest[0..(egt + 1)].clone()
+            epos = estart + egt + 1
+            count += 1
+            if notes.len() < 12 {
+                let ln = extract_xml_attr(etag, "line") ?? "?"
+                let msg = extract_xml_attr(etag, "message") ?? "checkstyle violation"
+                notes.push("$fname:$ln: $msg")
+            }
+        }
+    }
+    (count, std.text.join(notes, "\n"))
+}
+
+/// Truncates verification output cleanly to the last `max_bytes` bytes (keeps the failure summary).
+pub fn tail_diagnostics(raw: str, max_bytes: u64 = 3500) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() <= max_bytes { return trimmed }
+    let start = trimmed.len() - max_bytes
+    "...[truncated]...\n${trimmed[start..trimmed.len()]}"
+}
+
+fn gradle_task_failed(output: str, task: str) -> bool {
+    for line in output.split("\n") {
+        if line.contains("$task FAILED")
+            || (line.contains("Execution failed for task") && (line.contains(":$task'") || line.contains("'$task'")))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Classifies Gradle / Java build failure output into a typed error code + compact diagnostics.
+/// Matches task failure markers per line so a passing `checkstyleMain UP-TO-DATE` never masks
+/// a subsequent `Execution failed for task ':app:compileTestJava'.` or `':app:test'.`.
+pub fn classify_gradle_failure(combined_output: str) -> (str, str) {
+    let diag = tail_diagnostics(combined_output, 3500)
+    if gradle_task_failed(combined_output, "checkstyleMain") || combined_output.contains("Checkstyle rule violations") {
+        return ("checkstyle_failed", diag)
+    }
+    if gradle_task_failed(combined_output, "checkstyleTest") {
+        return ("checkstyle_test_failed", diag)
+    }
+    if gradle_task_failed(combined_output, "compileTestJava")
+        || gradle_task_failed(combined_output, "compileJava")
+        || combined_output.contains("Compilation failed")
+        || combined_output.contains(": error:")
+    {
+        return ("java_compile_failed", diag)
+    }
+    if gradle_task_failed(combined_output, "test")
+        || combined_output.contains("There were failing tests")
+        || combined_output.contains("AssertionFailedError")
+        || combined_output.contains("AssertionError")
+        || combined_output.contains("FAILED")
+    {
+        return ("tests_failed_pristine", diag)
+    }
+    ("verify_cmd_failed", diag)
+}

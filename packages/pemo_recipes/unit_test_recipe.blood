@@ -1,5 +1,7 @@
 namespace pemo_recipes
 
+pub const MAX_REPAIR_ROUNDS_CAP: u64 = 2
+
 @derive(std.Json, Eq, Show)
 pub struct RecipeSummary {
     pub status: str
@@ -24,10 +26,131 @@ struct PatchStepOut {
     cost_usd: f64
 }
 
-/// Pure isolated unit-test generator recipe (Wave P1 Task 21 & Wave P5 Task 35; caps: []).
-/// Supports Python (`tests/`) and Java (`src/test/java/`), enforces mutation effectiveness
-/// (`tests_not_effective`), sealed `VerifiedTestPlan`, and exact NFR-RW-01 request budgets.
-pub fn run_unit_tests(since_version: str = "") -> RecipeSummary needs {
+@derive(std.Json, Eq, Show)
+struct FailedVerifyStepOut {
+    error_code: str
+    error_message: str
+}
+
+fn is_repairable_verify_error(code: str) -> bool {
+    code == "java_compile_failed"
+        || code == "checkstyle_failed"
+        || code == "checkstyle_test_failed"
+        || code == "tests_failed_pristine"
+        || code == "tests_not_effective"
+        || code == "tests_only_violated"
+        || code == "tests_check_failed"
+        || code == "malformed_model_output"
+        || code == "verify_cmd_failed"
+        || code == "coverage_below_threshold"
+}
+
+pub const MAX_EXISTING_STYLE_FILES: u64 = 3
+pub const MAX_EXISTING_STYLE_BYTES: u64 = 12_000
+
+fn file_stem(path: str) -> str {
+    let segs = path.split("/")
+    let name = if segs.is_empty() { path.clone() } else { segs[segs.len() - 1].clone() }
+    if name.ends_with(".java") { return name[0..(name.len() - 5)].clone() }
+    if name.ends_with(".py") { return name[0..(name.len() - 3)].clone() }
+    name
+}
+
+fn select_existing_style_refs(
+    src_files: Vec<pemo_core.DeltaFile>,
+    existing: Vec<pemo_core.ExistingFile>,
+) -> Vec<pemo_core.ExistingFile> {
+    if existing.is_empty() { return [] }
+    let stems: Vec<str> = []
+    for sf in src_files {
+        let st = file_stem(sf.path)
+        if !st.is_empty() && !stems.contains(st) { stems.push(st) }
+    }
+    let picked: Vec<pemo_core.ExistingFile> = []
+    let used_bytes: u64 = 0
+    // Pass 1: prefer existing tests matching a target source class stem (e.g. Foo.java -> FooTest.java).
+    for ef in existing {
+        if picked.len() >= MAX_EXISTING_STYLE_FILES { break }
+        let matched = for st in stems {
+            if ef.path.contains(st) { break true }
+        } else { false }
+        if matched && used_bytes + ef.content.len() <= MAX_EXISTING_STYLE_BYTES {
+            used_bytes += ef.content.len()
+            picked.push(ef.clone())
+        }
+    }
+    // Pass 2: if none matched by stem, take up to 1 small existing test purely as style reference.
+    if picked.is_empty() {
+        for ef in existing {
+            if ef.content.len() <= MAX_EXISTING_STYLE_BYTES {
+                picked.push(ef.clone())
+                break
+            }
+        }
+    }
+    picked
+}
+
+fn build_unit_test_base_prompt(
+    ctx: pemo_runner_sdk.RunnerJobContext,
+    analyzed: DeltaStepOut,
+    is_java: bool,
+    eff_branch: str,
+    test_prefix: str,
+    has_custom_verify: bool,
+) -> str {
+    let prompt = "Generate unit tests under $test_prefix for service ${ctx.target.service} (${ctx.target.language}, branch: $eff_branch).\n"
+    prompt.push("Return strict JSON {\"files\":[{\"path\":\"$test_prefix...\",\"content\":\"...\"}],\"summary\":\"...\"}. Do not wrap JSON in markdown fences.\n")
+    if is_java && has_custom_verify {
+        prompt.push("Write concise, idiomatic Java unit tests (JUnit 5 / AssertJ matching existing tests) under $test_prefix targeting the exact packages, constructors, and methods in the source files below. Focus on 1-3 highest-value test classes covering uncovered branches and edge cases. Preserve any license header, Javadoc, and line-length (<=100 chars) conventions visible in existing tests. Do not overwrite existing test files; create new focused *GapTest.java classes that pass `${ctx.target.verify_cmd}`.\n")
+    } else if is_java {
+        prompt.push("Write a standalone Java test class under $test_prefix in the same package as the target source class (named `<ClassName>Test.java`) with `public static void main(String[] args)` and NO external libraries. Assert real behavior of every method in the source code and throw `new AssertionError(...)` if a result is wrong.\n")
+    } else {
+        prompt.push("Write pytest tests under $test_prefix (e.g. ${test_prefix}test_app.py) importing from the source modules and asserting real outputs for multiple cases.\n")
+    }
+    for f in analyzed.files {
+        prompt.push("\n--- SOURCE: ${f.path} (${f.change_kind}) ---\n")
+        if !f.diff.trim().is_empty() {
+            prompt.push("--- UNIFIED GIT DIFF ---\n")
+            prompt.push(f.diff)
+            prompt.push("\n--- FULL CONTENT ---\n")
+        }
+        prompt.push(f.content)
+        prompt.push("\n")
+    }
+    let style_refs = select_existing_style_refs(analyzed.files, analyzed.existing)
+    if !style_refs.is_empty() {
+        prompt.push("\n=== EXISTING TESTS (for style/conventions reference; do not overwrite) ===\n")
+        for ef in style_refs {
+            prompt.push("\n--- EXISTING TEST: ${ef.path} ---\n")
+            prompt.push(ef.content)
+            prompt.push("\n")
+        }
+    }
+    prompt
+}
+
+fn build_repair_prompt(
+    base_prompt: str,
+    round: u64,
+    prev_candidate: str,
+    err_code: str,
+    err_msg: str,
+) -> str {
+    let p = base_prompt.clone()
+    p.push("\n=== REPAIR ATTEMPT $round ===\n")
+    p.push("The previous generated test patch FAILED verification with error code `$err_code`:\n")
+    p.push(pemo_core.tail_diagnostics(err_msg, 3500))
+    p.push("\nPrevious candidate patch (fix ALL errors above without breaking conventions):\n")
+    p.push(pemo_core.tail_diagnostics(prev_candidate, 6000))
+    p.push("\nReturn the complete corrected strict JSON object {\"files\":[...],\"summary\":\"...\"} only.\n")
+    p
+}
+
+/// Pure isolated unit-test generator recipe (Wave P1 Task 21, Wave P5 Task 35, Wave P7 Tasks 38/40/41; caps: []).
+/// Supports configurable multi-module paths/branches/verify_cmd, bounded in-job repair loop (0..2 rounds)
+/// with distinct step names and error-salted input_hashes, sealed `VerifiedTestPlan`, and NFR-RW-01 budgets.
+pub fn run_unit_tests(since_version: str = "", max_repairs: u64 = 2) -> RecipeSummary needs {
     pemo_runner_sdk.OrchestratorSvc,
     pemo_runner_sdk.GitLabSvc,
     pemo_runner_sdk.LlmSvc,
@@ -38,9 +161,12 @@ pub fn run_unit_tests(since_version: str = "") -> RecipeSummary needs {
     pemo_runner_sdk.OrchestratorSvc.heartbeat()?
 
     let is_java = ctx.target.language == "java" || ctx.recipe == "unit-tests-java"
-    let src_paths = if is_java { "src/main/java/**" } else { "src/**" }
-    let test_prefix = if is_java { "src/test/java/" } else { "tests/" }
-    let test_glob = if is_java { "src/test/java/**" } else { "tests/**" }
+    let eff_branch = pemo_core.effective_branch(ctx.target)
+    let src_paths = pemo_core.effective_source_paths(ctx.target, if is_java { "src/main/java/**" } else { "src/**" })
+    let test_prefix = pemo_core.effective_test_prefix(ctx.target, if is_java { "src/test/java/" } else { "tests/" })
+    let test_glob = "${test_prefix}**"
+    let has_custom_verify = !ctx.target.verify_cmd.trim().is_empty()
+    let eff_max_repairs = if max_repairs > MAX_REPAIR_ROUNDS_CAP { MAX_REPAIR_ROUNDS_CAP } else { max_repairs }
 
     // Step 1: analyze (1 batch get_delta, 0 get_file).
     let an_in = pemo_core.sha256_hex("ut-analyze:${ctx.target.project_id}:${ctx.input_version}:$since_version")
@@ -49,7 +175,7 @@ pub fn run_unit_tests(since_version: str = "") -> RecipeSummary needs {
             std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid analyze step")
         }
     } else {
-        let d = pemo_runner_sdk.GitLabSvc.get_delta(ctx.target.project_id, "main", since_version, src_paths, test_glob, test_glob)?
+        let d = pemo_runner_sdk.GitLabSvc.get_delta(ctx.target.project_id, eff_branch, since_version, src_paths, test_glob, test_glob)?
         let out = DeltaStepOut { base_sha: d.base_sha, source_version: d.source_version, files: d.files, existing: d.existing }
         let _ = pemo_runner_sdk.OrchestratorSvc.save_step("analyze", 1, an_in, "completed", std.json.encode(out), 0, 0.0)?
         out
@@ -60,43 +186,159 @@ pub fn run_unit_tests(since_version: str = "") -> RecipeSummary needs {
         return RecipeSummary { status: "noop", item_id: analyzed.source_version }
     }
 
-    // Step 2: generate (actual changed source content in prompt; zero fixture markers).
-    let gen_in = pemo_core.sha256_hex("ut-generate:${analyzed.source_version}:${analyzed.base_sha}")
-    let generated = if pemo_runner_sdk.find_completed_step(ctx.steps, "generate", gen_in)? is .Some(saved) {
-        try { std.json.decode<PatchStepOut>(saved)? } catch {
-            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid generate step")
-        }
-    } else {
-        let prompt = "Generate unit tests under $test_prefix for service ${ctx.target.service} (${ctx.target.language}).\n"
-        prompt.push("Return strict JSON {\"files\":[{\"path\":\"$test_prefix...\",\"content\":\"...\"}],\"summary\":\"...\"}. Do not wrap JSON in markdown fences.\n")
-        if is_java {
-            prompt.push("Write a standalone Java test class com.demo.PaymentsTest at src/test/java/com/demo/PaymentsTest.java with public static void main(String[] args) and NO external libraries (no JUnit). Assert real behavior of every method in the source code and throw new AssertionError(...) if a result is wrong.\n")
+    let base_prompt = build_unit_test_base_prompt(ctx, analyzed, is_java, eff_branch, test_prefix, has_custom_verify)
+    let lang = if is_java { "java" } else { "python" }
+
+    // Steps 2 & 3: bounded generate -> verify repair loop (Wave P7 FR-PG-07).
+    // Round 0 uses canonical step names ("generate", "verify") for P0-P6 parity;
+    // repair rounds use distinct step names ("generate-r1", "generate-r2") with error-salted input_hash
+    // so retries NEVER replay broken cached code!
+    let used_turns = ctx.usage.turns
+    let used_tokens = ctx.usage.tokens
+    let used_cost = ctx.usage.cost_usd
+    let total_gen_tokens: u64 = 0
+    let last_err_code = ""
+    let last_err_msg = ""
+    let last_candidate_json = ""
+    let verified_opt: Option<pemo_runner_sdk.VerifiedTestPlan> = .None
+    let verified_round: u64 = 0
+
+    let round: u64 = 0
+    while round <= eff_max_repairs {
+        let gen_step = if round == 0 { "generate" } else { "generate-r$round" }
+        let fail_ver_step = "verify-r$round"
+        let gen_order = 2 + (round * 2)
+        let err_salt = if round == 0 { "" } else { pemo_core.sha256_hex("$last_err_code:$last_err_msg") }
+        let gen_in = if round == 0 {
+            pemo_core.sha256_hex("ut-generate:${analyzed.source_version}:${analyzed.base_sha}")
         } else {
-            prompt.push("Write pytest tests at tests/test_app.py importing from app and asserting real outputs for multiple cases.\n")
+            pemo_core.sha256_hex("ut-generate:${analyzed.source_version}:${analyzed.base_sha}:r$round:$err_salt")
         }
-        for f in analyzed.files {
-            prompt.push("\n--- SOURCE: ${f.path} ---\n")
-            prompt.push(f.content)
-            prompt.push("\n")
+
+        // If this round already failed verification in a prior crashed attempt, resume directly to next round
+        // without re-calling LLM or re-running broken verification!
+        let prior_fail_opt = pemo_runner_sdk.find_failed_step(ctx.steps, fail_ver_step)
+        if prior_fail_opt is .Some(pf_json) {
+            if pemo_runner_sdk.find_completed_step(ctx.steps, gen_step, gen_in)? is .Some(saved) {
+                if (try { std.json.decode<PatchStepOut>(saved)? }) is .Ok(rp) {
+                    total_gen_tokens += rp.tokens_used
+                    last_candidate_json = std.json.encode(rp.patch)
+                }
+            }
+            let pf = try { std.json.decode<FailedVerifyStepOut>(pf_json)? } catch {
+                std.json.Bad { .. } => FailedVerifyStepOut { error_code: "verify_cmd_failed", error_message: "previous verification failed" }
+            }
+            last_err_code = pf.error_code
+            last_err_msg = pf.error_message
+            if round >= eff_max_repairs {
+                fail pemo_core.PemoError.make(422, last_err_code, last_err_msg, false, 0)
+            }
+            round += 1
+            continue
         }
-        let comp = pemo_runner_sdk.LlmSvc.chat("Emit strict JSON unit tests only.", prompt, "low")?
-        let patch = try { std.json.decode<pemo_core.DocsPatch>(pemo_core.extract_json_object(comp.content))? } catch {
-            std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "LLM did not return valid DocsPatch JSON")
+
+        // Load or generate candidate patch for this round.
+        let round_patch_res: Result<PatchStepOut, pemo_core.PemoError> = if pemo_runner_sdk.find_completed_step(ctx.steps, gen_step, gen_in)? is .Some(saved) {
+            try {
+                let dec = std.json.decode<PatchStepOut>(saved)?
+                .Ok(dec)
+            } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid saved $gen_step step")
+            }
+        } else {
+            // Respect job budgets strictly before launching a repair LLM call!
+            if round > 0 && (used_turns >= ctx.budget.max_turns || used_tokens >= ctx.budget.max_tokens || used_cost >= ctx.budget.max_cost_usd) {
+                fail pemo_core.PemoError.make(422, last_err_code, "repair loop stopped (job budget exhausted): $last_err_msg", false, 0)
+            }
+            pemo_runner_sdk.OrchestratorSvc.heartbeat()?
+            let prompt = if round == 0 {
+                base_prompt.clone()
+            } else {
+                build_repair_prompt(base_prompt, round, last_candidate_json, last_err_code, last_err_msg)
+            }
+            let comp = pemo_runner_sdk.LlmSvc.chat("Emit strict JSON unit tests only.", prompt, "low")?
+            used_turns += 1
+            used_tokens += comp.total_tokens
+            used_cost += comp.cost_usd
+            let decoded: Result<pemo_core.DocsPatch, pemo_core.PemoError> = try {
+                .Ok(std.json.decode<pemo_core.DocsPatch>(pemo_core.extract_json_object(comp.content))?)
+            } catch {
+                std.json.Bad { .. } => .Err(pemo_core.PemoError.make(422, "malformed_model_output", "LLM did not return valid DocsPatch JSON"))
+            }
+            match decoded {
+                .Ok(patch) => {
+                    let out = PatchStepOut { patch, tokens_used: comp.total_tokens, cost_usd: comp.cost_usd }
+                    let _ = pemo_runner_sdk.OrchestratorSvc.save_step(gen_step, gen_order, gen_in, "completed", std.json.encode(out), comp.total_tokens, comp.cost_usd)?
+                    .Ok(out)
+                }
+                .Err(pe) => {
+                    last_candidate_json = comp.content.clone()
+                    let _ = pemo_runner_sdk.OrchestratorSvc.save_step(
+                        gen_step,
+                        gen_order,
+                        gen_in,
+                        "failed",
+                        std.json.encode(FailedVerifyStepOut { error_code: pe.code.clone(), error_message: pe.message.clone() }),
+                        comp.total_tokens,
+                        comp.cost_usd,
+                    )?
+                    .Err(pe)
+                }
+            }
         }
-        let out = PatchStepOut { patch, tokens_used: comp.total_tokens, cost_usd: comp.cost_usd }
-        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("generate", 2, gen_in, "completed", std.json.encode(out), comp.total_tokens, comp.cost_usd)?
-        out
+
+        let round_err: Option<pemo_core.PemoError> = match round_patch_res {
+            .Err(pe) => .Some(pe)
+            .Ok(rp) => {
+                total_gen_tokens += rp.tokens_used
+                last_candidate_json = std.json.encode(rp.patch)
+                pemo_runner_sdk.OrchestratorSvc.heartbeat()?
+                let vres: Result<pemo_runner_sdk.VerifiedTestPlan, pemo_core.PemoError> = try {
+                    .Ok(pemo_runner_sdk.verify_unit_tests_plan(lang, test_prefix, rp.patch, analyzed.files, analyzed.existing, ctx.target.verify_cmd)?)
+                } catch {
+                    ve => .Err(ve)
+                }
+                match vres {
+                    .Ok(vp) => {
+                        verified_opt = .Some(vp)
+                        verified_round = round
+                        .None
+                    }
+                    .Err(ve) => .Some(ve)
+                }
+            }
+        }
+
+        if verified_opt is .Some(_) { break }
+
+        let .Some(err) = round_err else {
+            fail pemo_core.PemoError.make(500, "internal_error", "missing verification error")
+        }
+        let diag_msg = pemo_core.tail_diagnostics(err.message, 3500)
+        let f_out = FailedVerifyStepOut { error_code: err.code.clone(), error_message: diag_msg.clone() }
+        let f_in = pemo_core.sha256_hex("ut-verify-fail:$gen_in:${err.code}")
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step(fail_ver_step, gen_order + 1, f_in, "failed", std.json.encode(f_out), 0, 0.0)?
+
+        last_err_code = err.code.clone()
+        last_err_msg = diag_msg
+        if !is_repairable_verify_error(err.code) || round >= eff_max_repairs {
+            fail pemo_core.PemoError { retryable: false, ..err }
+        }
+        round += 1
     }
 
-    // Step 3: verify (scope check + pristine pass + broken-code fail -> sealed VerifiedTestPlan).
-    let lang = if is_java { "java" } else { "python" }
-    let ver_in = pemo_core.sha256_hex("ut-verify:${std.json.encode(generated.patch)}")
-    let verified = pemo_runner_sdk.verify_unit_tests_plan(lang, test_prefix, generated.patch, analyzed.files, analyzed.existing)?
+    let .Some(verified) = verified_opt else {
+        fail pemo_core.PemoError.make(422, if last_err_code.is_empty() { "verify_cmd_failed" } else { last_err_code }, last_err_msg, false, 0)
+    }
+
+    let ver_order = 3 + (verified_round * 2)
+    let ver_in = pemo_core.sha256_hex("ut-verify:${std.json.encode(verified.patch)}")
     if pemo_runner_sdk.find_completed_step(ctx.steps, "verify", ver_in)? is .None {
-        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("verify", 3, ver_in, "completed", "{\"proof\":\"${verified.proof()}\"}", 0, 0.0)?
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("verify", ver_order, ver_in, "completed", "{\"proof\":\"${verified.proof()}\",\"repair_rounds\":$verified_round}", 0, 0.0)?
     }
 
     // Step 4: publish (requires sealed VerifiedTestPlan).
+    let pub_order = ver_order + 1
     let pub_in = pemo_core.sha256_hex("ut-publish:${analyzed.source_version}:${verified.proof()}")
     let pub_out = if pemo_runner_sdk.find_completed_step(ctx.steps, "publish", pub_in)? is .Some(saved) {
         try { std.json.decode<pemo_runner_sdk.PublishOutcome>(saved)? } catch {
@@ -104,7 +346,7 @@ pub fn run_unit_tests(since_version: str = "") -> RecipeSummary needs {
         }
     } else {
         let outcome = pemo_runner_sdk.CodePublishSvc.publish_verified_tests(ctx, analyzed.source_version, analyzed.base_sha, verified)?
-        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("publish", 4, pub_in, "completed", std.json.encode(outcome), 0, 0.0)?
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("publish", pub_order, pub_in, "completed", std.json.encode(outcome), 0, 0.0)?
         outcome
     }
 
@@ -115,6 +357,6 @@ pub fn run_unit_tests(since_version: str = "") -> RecipeSummary needs {
         item_id: analyzed.source_version
         mr_iid: pub_out.mr_iid
         merged: pub_out.merged
-        tokens_used: generated.tokens_used
+        tokens_used: total_gen_tokens
     }
 }

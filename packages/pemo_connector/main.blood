@@ -89,6 +89,45 @@ pub fn main() -> u8 {
             return 1
         }
         let llm_model = std.sys.Env.var("PEMO_LLM_MODEL") ?? "pemo-chat"
+        let http_timeout_ms = try {
+            parse_http_timeout_ms(std.sys.Env.var("PEMO_HTTP_TIMEOUT_MS") ?? "")?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("pemo-connector: ${e.code}: ${e.message}")
+                return 1
+            }
+        }
+        let in_rate_raw = (std.sys.Env.var("PEMO_LLM_INPUT_COST_PER_1M") ?? "").trim()
+        let out_rate_raw = (std.sys.Env.var("PEMO_LLM_OUTPUT_COST_PER_1M") ?? "").trim()
+        let llm_pricing: Option<LlmPricing> = if !in_rate_raw.is_empty() || !out_rate_raw.is_empty() {
+            let def_p = default_pricing_for_model(llm_model)
+            let in_p = if in_rate_raw.is_empty() { def_p.input_per_1m_usd } else {
+                try { std.num.parse_f64(in_rate_raw)? } catch {
+                    std.Malformed {} => {
+                        std.sys.Stdio.eprintln("pemo-connector: invalid_pricing_config: PEMO_LLM_INPUT_COST_PER_1M must be a number")
+                        return 1
+                    }
+                }
+            }
+            let out_p = if out_rate_raw.is_empty() { def_p.output_per_1m_usd } else {
+                try { std.num.parse_f64(out_rate_raw)? } catch {
+                    std.Malformed {} => {
+                        std.sys.Stdio.eprintln("pemo-connector: invalid_pricing_config: PEMO_LLM_OUTPUT_COST_PER_1M must be a number")
+                        return 1
+                    }
+                }
+            }
+            let p = LlmPricing { input_per_1m_usd: in_p, output_per_1m_usd: out_p }
+            try { validate_llm_pricing(p)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("pemo-connector: ${e.code}: ${e.message}")
+                    return 1
+                }
+            }
+            .Some(p)
+        } else {
+            .None
+        }
 
         let sync_interval_sec = try {
             std.num.parse_u64((std.sys.Env.var("PEMO_SYNC_INTERVAL_SEC") ?? "0").trim())?
@@ -99,6 +138,7 @@ pub fn main() -> u8 {
         let sync_projects_raw = std.sys.Env.var("PEMO_SYNC_PROJECTS") ?? "101,102"
         let last_sync_ms: u64 = 0
 
+        let gitlab_api_mode = (std.sys.Env.var("PEMO_GITLAB_API_MODE") ?? "mock").trim().lower()
         let upstream_base = if mode == "llm" { llm_url } else { gl_url }
         let cfg = ConnectorServerConfig {
             mode: mode.clone()
@@ -107,19 +147,27 @@ pub fn main() -> u8 {
             gitlab_token: gl_tok.clone()
             llm_api_key: llm_key
             llm_model
+            llm_pricing
+            gitlab_api_mode
         }
         let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         try {
-            provide { http.DnsLookup, http.ClientFetch(fetch_cfg), UpstreamHttp.FromBaseUrl(upstream_base), ConnectorApp(cfg), SyncCheckpoint.Noop } {
+            provide { http.DnsLookup, http.ClientFetch(fetch_cfg), UpstreamHttp.FromBaseUrlWithTimeout(upstream_base, http_timeout_ms), ConnectorApp(cfg), SyncCheckpoint.Noop } {
                 let listener = http.listen_on(http.ANY_ADDR, port)?
                 defer { std.sys.Net.close(move listener) ?? () }
                 let signals = std.sys.Signals.open([.Int, .Term])?
                 defer { signals.close() ?? () }
                 std.sys.Stdio.eprintln("pemo-connector ($mode) listening on 0.0.0.0:$port -> $upstream_base sync_interval=${sync_interval_sec}s")
+                let srv_http_cfg = http.Config {
+                    max_body: MAX_SNAPSHOT_BYTES
+                    idle_ms: http_timeout_ms
+                    write_ms: http_timeout_ms
+                    ..http.Config {}
+                }
                 let opts = if mode == "gitlab" && sync_interval_sec > 0 {
-                    http.ServeOptions { tick_ms: .Some(1000) }
+                    http.ServeOptions { config: srv_http_cfg, tick_ms: .Some(1000) }
                 } else {
-                    http.ServeOptions {}
+                    http.ServeOptions { config: srv_http_cfg }
                 }
                 http.serve_on_signals(listener, signals, opts, { now_ms =>
                     if mode == "gitlab" && sync_interval_sec > 0 && (last_sync_ms == 0 || now_ms >= last_sync_ms + sync_interval_sec * 1000) {

@@ -27,10 +27,10 @@ pub fn VerifiedCodeFixPlan.proof(p: VerifiedCodeFixPlan) -> str {
     p.proof_hash.clone()
 }
 
-/// Verification services for Wave P1-P2 recipes.
+/// Verification services for Wave P1-P2 & Wave P7 recipes.
 pub service TestVerifySvc {
-    /// Runs tests on pristine source (must pass) and on broken copy (must fail; else `tests_not_effective`).
-    fn verify_tests_and_mutation(language: str, patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError }
+    /// Runs configured `verify_cmd` (e.g. Gradle/Checkstyle/JaCoCo) or built-in pristine + mutation checks.
+    fn verify_tests_and_mutation(language: str, verify_cmd: str, patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError }
 }
 
 pub service CodeFixVerifySvc {
@@ -63,9 +63,10 @@ pub fn verify_unit_tests_plan(
     patch: pemo_core.DocsPatch,
     repo_files: Vec<pemo_core.DeltaFile>,
     existing: Vec<pemo_core.ExistingFile>,
+    verify_cmd: str = "",
 ) -> VerifiedTestPlan needs { TestVerifySvc } fails { pemo_core.PemoError } {
     pemo_core.validate_test_patch(patch, allowed_prefix)?
-    TestVerifySvc.verify_tests_and_mutation(language, patch, repo_files)?
+    TestVerifySvc.verify_tests_and_mutation(language, verify_cmd, patch, repo_files)?
 
     let ex_paths: Vec<str> = []
     for ef in existing { ex_paths.push(ef.path.clone()) }

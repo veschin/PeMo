@@ -20,9 +20,19 @@ pub fn main() -> u8 {
         let orch_url = std.sys.Env.var("PEMO_ORCHESTRATOR_URL") ?? "http://orchestrator:9000"
         let gl_url = std.sys.Env.var("PEMO_CONNECTOR_GITLAB_URL") ?? "http://connector-gitlab:8080"
         let llm_url = std.sys.Env.var("PEMO_CONNECTOR_LLM_URL") ?? "http://connector-llm:8080"
+        let http_timeout_ms = try {
+            parse_runner_timeout_ms(std.sys.Env.var("PEMO_HTTP_TIMEOUT_MS") ?? "")?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("pemo-runner: ${e.code}: ${e.message}")
+                return 1
+            }
+        }
+        let llm_stream_raw = (std.sys.Env.var("PEMO_LLM_STREAM") ?? "true").trim().lower()
+        let llm_stream = !(llm_stream_raw == "0" || llm_stream_raw == "false")
         let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
 
-        provide { http.DnsLookup, http.ClientFetch(fetch_cfg), ServiceHttp.Live } {
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg), ServiceHttp.LiveWithTimeout(http_timeout_ms) } {
             if mode == "trigger" {
                 let ctrl_tok = std.sys.Env.var("PEMO_JOB_TOKEN") ?? ""
                 let target = pemo_core.TargetSpec {
@@ -65,11 +75,13 @@ pub fn main() -> u8 {
                     orchestrator_url: orch_url
                     connector_gitlab_url: gl_url
                     connector_llm_url: llm_url
+                    llm_stream
                 }
                 let otlp_endpoint = std.sys.Env.var("PEMO_OTEL_EXPORTER_OTLP_ENDPOINT") ?? (std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "")
+                let since_version = (std.sys.Env.var("PEMO_SINCE_VERSION") ?? "").trim()
                 let start_ns = std.sys.Clock.now()
                 if mode == "run" {
-                    let sum = try { run_llm_docs_job_http(cfg.clone())? } catch {
+                    let sum = try { run_llm_docs_job_http(cfg.clone(), since_version)? } catch {
                         e => {
                             let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
                             emit_runner_otlp_span(otlp_endpoint, job_id, tid, "llm-docs", "failed", 0, cost, 0, start_ns)
@@ -83,7 +95,7 @@ pub fn main() -> u8 {
                     return 0
                 }
                 if mode == "unit-tests" {
-                    let sum = try { run_unit_tests_job_http(cfg.clone())? } catch {
+                    let sum = try { run_unit_tests_job_http(cfg.clone(), since_version)? } catch {
                         e => {
                             let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
                             emit_runner_otlp_span(otlp_endpoint, job_id, tid, "unit-tests", "failed", 0, cost, 0, start_ns)

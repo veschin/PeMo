@@ -20,18 +20,136 @@ pub fn validate_scoped_path(path: str, allowed_prefix: str) -> () fails { PemoEr
 }
 
 /// Portable built-in docs_check (docs/contracts/llm-docs.md):
-/// every file under docs/llm/, non-empty Markdown with heading and non-tiny body.
-pub fn validate_docs_patch(patch: DocsPatch) -> () fails { PemoError } {
+/// every file under allowed_prefix (default docs/llm/), non-empty Markdown with heading and non-tiny body.
+pub fn validate_docs_patch(patch: DocsPatch, allowed_prefix: str = "docs/llm/") -> () fails { PemoError } {
     if patch.files.is_empty() {
         fail PemoError.make(422, "docs_check_failed", "docs patch contains no files")
     }
     for f in patch.files {
-        validate_scoped_path(f.path, "docs/llm/")?
+        validate_scoped_path(f.path, allowed_prefix)?
         let trimmed = f.content.trim()
         if trimmed.len() < 20 || !trimmed.starts_with("#") {
             fail PemoError.make(422, "docs_check_failed", "docs file must be non-trivial markdown with heading: ${f.path}")
         }
     }
+}
+
+/// Validates a Git branch name for TargetSpec (Wave P7 FR-PG-04).
+pub fn validate_branch_name(branch: str) -> () fails { PemoError } {
+    let b = branch.trim()
+    if b.is_empty() {
+        fail PemoError.make(400, "invalid_target_config", "default_branch must not be empty")
+    }
+    if b.starts_with("/")
+        || b.starts_with("-")
+        || b.contains("..")
+        || b.contains(" ")
+        || b.contains("\t")
+        || b.contains("\n")
+        || b.contains("\r")
+        || b.contains("\\")
+        || b.contains("\0")
+        || b.contains(";")
+        || b.contains("~")
+        || b.contains("^")
+        || b.contains(":")
+        || b.contains("?")
+        || b.contains("*")
+    {
+        fail PemoError.make(400, "invalid_target_config", "invalid branch name: $b")
+    }
+}
+
+/// Validates a comma-separated list of path globs (rejects traversal, leading /, backslashes).
+pub fn validate_glob_list(csv: str, field_name: str) -> () fails { PemoError } {
+    if csv.trim().is_empty() { return () }
+    for raw in csv.split(",") {
+        let p = raw.trim()
+        if p.is_empty() {
+            fail PemoError.make(400, "invalid_target_config", "empty entry in $field_name")
+        }
+        if p.starts_with("/") || p.contains("..") || p.contains("\\") || p.contains("\0") {
+            fail PemoError.make(400, "invalid_target_config", "unsafe path glob in $field_name: $p")
+        }
+    }
+}
+
+/// Validates an optional directory prefix (must end with `/`, no traversal or leading `/`).
+pub fn validate_prefix_opt(prefix: str, field_name: str) -> () fails { PemoError } {
+    let p = prefix.trim()
+    if p.is_empty() { return () }
+    if p.starts_with("/") || p.contains("..") || p.contains("\\") || p.contains("\0") || !p.ends_with("/") {
+        fail PemoError.make(400, "invalid_target_config", "$field_name must be a relative prefix ending with '/': $p")
+    }
+}
+
+/// Validates an optional verification command string (argv-only execution, rejects shell metacharacters).
+pub fn validate_verify_cmd(cmd: str) -> () fails { PemoError } {
+    let c = cmd.trim()
+    if c.is_empty() { return () }
+    if c.contains(";")
+        || c.contains("&")
+        || c.contains("|")
+        || c.contains("`")
+        || c.contains("$(")
+        || c.contains(">")
+        || c.contains("<")
+        || c.contains("\t")
+        || c.contains("\n")
+        || c.contains("\r")
+        || c.contains("\0")
+    {
+        fail PemoError.make(400, "unsafe_verify_cmd", "verify_cmd must not contain shell metacharacters")
+    }
+    let first_tok = c.split(" ")[0].trim()
+    if first_tok.is_empty() || first_tok.contains("..") {
+        fail PemoError.make(400, "unsafe_verify_cmd", "invalid executable in verify_cmd")
+    }
+}
+
+/// Validates all configurable Wave P7 TargetSpec fields (FR-PG-04).
+pub fn validate_target_spec(target: TargetSpec) -> () fails { PemoError } {
+    if !target.default_branch.trim().is_empty() {
+        validate_branch_name(target.default_branch)?
+    }
+    validate_glob_list(target.source_paths, "source_paths")?
+    validate_glob_list(target.output_paths, "output_paths")?
+    validate_prefix_opt(target.test_prefix, "test_prefix")?
+    validate_verify_cmd(target.verify_cmd)?
+}
+
+pub fn effective_branch(target: TargetSpec) -> str {
+    let b = target.default_branch.trim()
+    if b.is_empty() { "main" } else { b }
+}
+
+pub fn effective_source_paths(target: TargetSpec, fallback: str) -> str {
+    let p = target.source_paths.trim()
+    if p.is_empty() { fallback.clone() } else { p }
+}
+
+pub fn effective_output_paths(target: TargetSpec, fallback: str) -> str {
+    let p = target.output_paths.trim()
+    if p.is_empty() { fallback.clone() } else { p }
+}
+
+pub fn effective_test_prefix(target: TargetSpec, fallback: str) -> str {
+    let p = target.test_prefix.trim()
+    if p.is_empty() { fallback.clone() } else { p }
+}
+
+pub fn prefix_from_glob(glob: str, fallback: str) -> str {
+    let first = glob.split(",")[0].trim()
+    if first.ends_with("/**") {
+        return first[0..(first.len() - 2)].clone()
+    }
+    if first.ends_with("/*") {
+        return first[0..(first.len() - 1)].clone()
+    }
+    if first.ends_with("/") {
+        return first
+    }
+    fallback.clone()
 }
 
 /// Match simple glob pattern (`src/**`, `docs/llm/**`, `README.md`).

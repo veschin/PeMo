@@ -26,6 +26,41 @@ pub struct LlmImageInput {
 
 pub const MAX_TOOL_CALL_INDEX: u64 = 64
 
+/// Per-1M-token LLM pricing configuration (Wave P7 FR-PG-02).
+@derive(std.Json, Copy, Eq, Show)
+pub struct LlmPricing {
+    pub input_per_1m_usd: f64
+    pub output_per_1m_usd: f64
+}
+
+pub fn default_pricing_for_model(model: str) -> LlmPricing {
+    let m = model.lower()
+    if m.contains("deepseek") {
+        return LlmPricing { input_per_1m_usd: 0.27, output_per_1m_usd: 1.10 }
+    }
+    LlmPricing { input_per_1m_usd: 0.50, output_per_1m_usd: 1.50 }
+}
+
+pub fn validate_llm_pricing(pricing: LlmPricing) -> () fails { pemo_core.PemoError } {
+    if !(pricing.input_per_1m_usd >= 0.0) || !(pricing.output_per_1m_usd >= 0.0) {
+        fail pemo_core.PemoError.make(400, "invalid_pricing_config", "LLM token pricing rates must be finite and non-negative")
+    }
+}
+
+pub fn compute_llm_cost_usd(
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    pricing: LlmPricing,
+) -> f64 fails { pemo_core.PemoError } {
+    validate_llm_pricing(pricing)?
+    if prompt_tokens > 0 || completion_tokens > 0 {
+        return (prompt_tokens.to_f64() * pricing.input_per_1m_usd + completion_tokens.to_f64() * pricing.output_per_1m_usd) / 1_000_000.0
+    }
+    let blended = (pricing.input_per_1m_usd + pricing.output_per_1m_usd) / 2.0
+    (total_tokens.to_f64() * blended) / 1_000_000.0
+}
+
 /// Validates tool definitions before serializing into upstream LLM request (FR-L-02).
 /// Rejects empty tool names and malformed or trailing-token `parameters_json` to prevent JSON injection.
 pub fn validate_llm_tools(tools: Vec<LlmToolSpec>) -> () fails { pemo_core.PemoError } {
@@ -298,7 +333,7 @@ pub fn encode_llm_result_as_sse(res: LlmResult) -> str {
     "data: {\"choices\":[{\"index\":0,\"delta\":{${std.text.join(delta_fields, ",")}}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":${res.prompt_tokens},\"completion_tokens\":${res.completion_tokens},\"total_tokens\":${res.total_tokens}}}\n\ndata: [DONE]\n\n"
 }
 
-/// Extended LLM Proxy connector (FR-L-01..FR-L-04): streaming SSE, tools, image input, reasoning, structured output.
+/// Extended LLM Proxy connector (FR-L-01..FR-L-04, FR-PG-02): streaming SSE, tools, image input, reasoning, structured output, split prompt/completion billing.
 pub fn llm_chat_completions_ext(
     api_key: str,
     model: str,
@@ -313,6 +348,7 @@ pub fn llm_chat_completions_ext(
     tool_choice: str = "",
     images: Vec<LlmImageInput> = [],
     response_format: str = "",
+    pricing_override: Option<LlmPricing> = .None,
 ) -> LlmResult needs { UpstreamHttp } fails { pemo_core.PemoError } {
     if api_key.trim().is_empty() {
         fail pemo_core.PemoError.make(401, "provider_auth_missing", "LLM provider API key is missing")
@@ -320,6 +356,11 @@ pub fn llm_chat_completions_ext(
     if reasoning_effort == "medium" {
         fail pemo_core.PemoError.make(400, "invalid_reasoning_effort", "reasoning_effort must be one of low, high, xhigh, off")
     }
+    let pricing = match pricing_override {
+        .Some(p) => p
+        .None => default_pricing_for_model(model)
+    }
+    validate_llm_pricing(pricing)?
     if used_tokens >= budget.max_tokens || used_cost >= budget.max_cost_usd {
         fail pemo_core.PemoError.make(422, "budget_exceeded", "job LLM budget already exhausted")
     }
@@ -353,7 +394,7 @@ pub fn llm_chat_completions_ext(
     } else {
         parse_openai_chat_json(resp_body)?
     }
-    let cost = total_tokens.to_f64() * 0.00001
+    let cost = compute_llm_cost_usd(prompt_tokens, completion_tokens, total_tokens, pricing)?
     if used_tokens + total_tokens > budget.max_tokens || used_cost + cost > budget.max_cost_usd {
         fail pemo_core.PemoError.make(422, "budget_exceeded", "LLM response exceeded job token/cost budget")
     }
