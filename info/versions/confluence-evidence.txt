@@ -1,0 +1,19 @@
+Observed version markers in the page HTML for https://confluence.example.com/pages/viewpage.action?pageId=1001
+
+Confluence 7.19.19
+https://docs.atlassian.com/confluence/docs-719/
+confluence-help-link href="https://docs.atlassian.com/confluence/docs-719/"
+
+Response headers (authenticated REST request):
+server: nginx
+x-seraph-loginreason: OK
+x-ausername: pemo
+x-server: confluence-node
+
+GET /status -> {"state":"RUNNING"}
+
+Default space:
+{"id":1000,"key":"DOCS","name":"DAP DevOps","type":"global"}
+
+SSO login page: https://confluence.example.com/login.action redirects to
+https://sso.example.com/auth/realms/sso/...

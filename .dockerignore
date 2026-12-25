@@ -1,0 +1,6 @@
+target
+.git
+.omp
+.ruff_cache
+scripts/__pycache__
+tests/topology/__pycache__

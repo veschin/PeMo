@@ -1,0 +1,17 @@
+aiohttp==3.14.1
+clickhouse-connect==1.4.2
+fastapi[standard]==0.139.0
+loguru==0.7.3
+natasha==1.6.0
+numpy==2.5.1
+onnxruntime==1.27.0
+pandas==3.0.3
+pydantic==2.13.4
+pydantic-settings==2.14.2
+pytest==9.1.1
+pytest-asyncio==1.4.0
+pytest-cov==7.1.0
+pytest-dotenv==0.5.2
+ruclip==0.0.2
+torch==2.12.1+cpu
+torchvision==0.27.1+cpu

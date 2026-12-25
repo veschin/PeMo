@@ -1,0 +1,656 @@
+{
+  "$defs": {
+    "branch": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "short_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "project_id",
+        "sha",
+        "short_id"
+      ],
+      "type": "object"
+    },
+    "commit": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {},
+        "branch": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "actions",
+        "branch",
+        "id",
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "create_commit_input": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "items": {},
+          "type": "array"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "commit_message": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        },
+        "start_branch": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "actions",
+        "branch",
+        "commit_message",
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "create_merge_request_input": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        },
+        "source_branch": {
+          "type": "string"
+        },
+        "target_branch": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "source_branch",
+        "target_branch",
+        "title"
+      ],
+      "type": "object"
+    },
+    "get_branch_input": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "branch",
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "get_delta_input": {
+      "additionalProperties": false,
+      "properties": {
+        "exclude": {
+          "type": "string"
+        },
+        "existing": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        },
+        "ref": {
+          "default": "main",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "get_delta_output": {
+      "additionalProperties": false,
+      "properties": {
+        "base_sha": {
+          "type": "string"
+        },
+        "files": {},
+        "ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_sha",
+        "files",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "get_file_input": {
+      "additionalProperties": false,
+      "properties": {
+        "file_path": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        },
+        "ref": {
+          "default": "main",
+          "type": "string"
+        }
+      },
+      "required": [
+        "file_path",
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "get_project_input": {
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "get_snapshot_input": {
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "type": "integer"
+        },
+        "ref": {
+          "default": "main",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "get_snapshot_output": {
+      "additionalProperties": false,
+      "properties": {
+        "base_sha": {
+          "type": "string"
+        },
+        "files": {},
+        "ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_sha",
+        "files",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "get_source_version_input": {
+      "additionalProperties": false,
+      "properties": {
+        "exclude": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        },
+        "ref": {
+          "default": "main",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "get_source_version_output": {
+      "additionalProperties": false,
+      "properties": {
+        "base_sha": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "source_version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_sha",
+        "ref",
+        "source_version"
+      ],
+      "type": "object"
+    },
+    "list_merge_requests_input": {
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "type": "integer"
+        },
+        "state": {
+          "enum": [
+            "opened",
+            "merged",
+            "closed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "list_projects_input": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "merge_merge_request_input": {
+      "additionalProperties": false,
+      "properties": {
+        "iid": {
+          "type": "integer"
+        },
+        "project_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "iid",
+        "project_id"
+      ],
+      "type": "object"
+    },
+    "merge_merge_request_output": {
+      "additionalProperties": false,
+      "properties": {
+        "iid": {
+          "type": "integer"
+        },
+        "merged_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "iid",
+        "merged_at",
+        "state"
+      ],
+      "type": "object"
+    },
+    "merge_request": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "iid": {
+          "type": "integer"
+        },
+        "merged_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "source_branch": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "opened",
+            "merged",
+            "closed"
+          ],
+          "type": "string"
+        },
+        "target_branch": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "web_url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "iid",
+        "project_id",
+        "sha",
+        "source_branch",
+        "state",
+        "target_branch",
+        "web_url"
+      ],
+      "type": "object"
+    },
+    "project": {
+      "additionalProperties": false,
+      "properties": {
+        "archived": {
+          "type": "boolean"
+        },
+        "default_branch": {
+          "type": "string"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path_with_namespace": {
+          "type": "string"
+        },
+        "web_url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "archived",
+        "default_branch",
+        "id",
+        "name",
+        "path_with_namespace",
+        "web_url"
+      ],
+      "type": "object"
+    },
+    "repository_file": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "last_commit_id": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "integer"
+        },
+        "ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content",
+        "file_path",
+        "last_commit_id",
+        "project_id",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "version_input": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "version_output": {
+      "additionalProperties": false,
+      "properties": {
+        "enterprise": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enterprise",
+        "revision",
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gitlab connector contract v1.0.0",
+  "type": "object",
+  "x-operations": [
+    {
+      "input": {
+        "$ref": "#/$defs/create_commit_input"
+      },
+      "kind": "mutation",
+      "method": "POST",
+      "output": {
+        "$ref": "#/$defs/commit"
+      },
+      "path": "/api/v4/projects/{project_id}/repository/commits",
+      "permissions": [
+        "commit:write"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/create_merge_request_input"
+      },
+      "kind": "mutation",
+      "method": "POST",
+      "output": {
+        "$ref": "#/$defs/merge_request"
+      },
+      "path": "/api/v4/projects/{project_id}/merge_requests",
+      "permissions": [
+        "merge_request:write"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/get_branch_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "$ref": "#/$defs/branch"
+      },
+      "path": "/api/v4/projects/{project_id}/repository/branches/{branch}",
+      "permissions": [
+        "branch:read"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/get_delta_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "$ref": "#/$defs/get_delta_output"
+      },
+      "path": "/api/v4/projects/{project_id}/repository/delta",
+      "permissions": [
+        "repository:read"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/get_file_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "$ref": "#/$defs/repository_file"
+      },
+      "path": "/api/v4/projects/{project_id}/repository/files/{file_path}",
+      "permissions": [
+        "repository:read"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/get_project_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "$ref": "#/$defs/project"
+      },
+      "path": "/api/v4/projects/{project_id}",
+      "permissions": [
+        "project:read"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/get_snapshot_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "$ref": "#/$defs/get_snapshot_output"
+      },
+      "path": "/api/v4/projects/{project_id}/repository/snapshot",
+      "permissions": [
+        "repository:read"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/get_source_version_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "$ref": "#/$defs/get_source_version_output"
+      },
+      "path": "/api/v4/projects/{project_id}/repository/source_version",
+      "permissions": [
+        "repository:read"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/list_merge_requests_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "items": {
+          "$ref": "#/$defs/merge_request"
+        },
+        "type": "array"
+      },
+      "path": "/api/v4/projects/{project_id}/merge_requests",
+      "permissions": [
+        "merge_request:read"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/list_projects_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "items": {
+          "$ref": "#/$defs/project"
+        },
+        "type": "array"
+      },
+      "path": "/api/v4/projects",
+      "permissions": [
+        "project:read"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/merge_merge_request_input"
+      },
+      "kind": "mutation",
+      "method": "PUT",
+      "output": {
+        "$ref": "#/$defs/merge_merge_request_output"
+      },
+      "path": "/api/v4/projects/{project_id}/merge_requests/{iid}/merge",
+      "permissions": [
+        "merge_request:merge"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/version_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "$ref": "#/$defs/version_output"
+      },
+      "path": "/api/v4/version",
+      "permissions": [
+        "system:read"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "pemo-chat",
+      "object": "model",
+      "created": 1798062909,
+      "owned_by": "pemo",
+      "max_model_len": 270336
+    }
+  ]
+}

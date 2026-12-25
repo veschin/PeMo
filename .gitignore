@@ -1,0 +1,13 @@
+/target/
+**/target/
+*.rs.bk
+.env
+.env.*
+!.env.example
+*.local
+.DS_Store
+.idea/
+.vscode/
+*.log
+__pycache__/
+*.pyc

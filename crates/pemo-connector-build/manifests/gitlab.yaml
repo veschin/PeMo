@@ -1,0 +1,258 @@
+manifest_version: 1
+name: gitlab
+contract_version: 1.0.0
+schedule: "0 2 * * *"
+base_url: http://mock-gitlab:8080
+sync:
+  mode: incremental
+  allow_empty_full_snapshot: false
+  page_size: 100
+  targets:
+    - {type: repository, key: "101", service: "orders-service", inputs: {ref: main}}
+    - {type: repository, key: "102", service: "payments-api"}
+  inputs: {ref: main}
+entities:
+  - name: project
+    stable_key: [id]
+    fields:
+      id: {type: int64, required: true}
+      name: {type: string, required: true}
+      path_with_namespace: {type: string, required: true}
+      default_branch: {type: string, required: true}
+      web_url: {type: string, required: true}
+      archived: {type: bool, required: true}
+  - name: branch
+    stable_key: [project_id, name]
+    fields:
+      project_id: {type: int64, required: true, source: target, target_path: key}
+      name: {type: string, required: true}
+      sha: {type: string, required: true, wire_path: commit.id}
+      short_id: {type: string, required: true, wire_path: commit.short_id}
+  - name: repository_file
+    stable_key: [project_id, file_path, ref]
+    fields:
+      project_id: {type: int64, required: true, source: target, target_path: key}
+      file_path: {type: string, required: true}
+      ref: {type: string, required: true, source: input}
+      content: {type: string, required: true}
+      last_commit_id: {type: string, required: true}
+  - name: merge_request
+    stable_key: [project_id, iid]
+    fields:
+      project_id: {type: int64, required: true, source: target, target_path: key}
+      id: {type: int64, required: true}
+      iid: {type: int64, required: true}
+      web_url: {type: string, required: true}
+      state: {type: enum, values: [opened, merged, closed], required: true}
+      source_branch: {type: string, required: true}
+      target_branch: {type: string, required: true}
+      title: {type: string, required: false, source: input}
+      description: {type: string, required: false, source: input}
+      sha: {type: string, required: true}
+      merged_at: {type: timestamp, required: false}
+  - name: commit
+    stable_key: [project_id, id]
+    fields:
+      project_id: {type: int64, required: true, source: target, target_path: key}
+      id: {type: string, required: true}
+      branch: {type: string, required: true}
+      actions: {type: json, required: true}
+operations:
+  - name: version
+    kind: read
+    method: GET
+    path: /api/v4/version
+    target_scope: global
+    permissions: [system:read]
+    input: {}
+    output:
+      schema:
+        version: {type: string, required: true}
+        revision: {type: string, required: true}
+        enterprise: {type: bool, required: true}
+  - name: list_projects
+    kind: read
+    method: GET
+    path: /api/v4/projects
+    target_scope: global
+    permissions: [project:read]
+    input: {}
+    output:
+      entity: project
+      list: true
+  - name: get_project
+    kind: read
+    method: GET
+    path: /api/v4/projects/{project_id}
+    target_scope: repository
+    permissions: [project:read]
+    target_bindings: {project_id: "target.key"}
+    input:
+      project_id: {type: int64, required: true}
+    output: {entity: project}
+  - name: get_branch
+    kind: read
+    method: GET
+    path: /api/v4/projects/{project_id}/repository/branches/{branch}
+    target_scope: repository
+    permissions: [branch:read]
+    target_bindings: {project_id: "target.key"}
+    input:
+      project_id: {type: int64, required: true}
+      branch: {type: string, required: true}
+    output: {entity: branch}
+  - name: get_file
+    kind: read
+    method: GET
+    path: /api/v4/projects/{project_id}/repository/files/{file_path}
+    target_scope: repository
+    permissions: [repository:read]
+    target_bindings: {project_id: "target.key"}
+    input:
+      project_id: {type: int64, required: true}
+      file_path: {type: string, required: true}
+      ref: {type: string, required: false, default: main}
+    output: {entity: repository_file}
+  - name: get_source_version
+    kind: read
+    method: GET
+    path: /api/v4/projects/{project_id}/repository/source_version
+    target_scope: repository
+    permissions: [repository:read]
+    target_bindings: {project_id: "target.key"}
+    input:
+      project_id: {type: int64, required: true}
+      ref: {type: string, required: false, default: main}
+      paths: {type: string, required: false}
+      exclude: {type: string, required: false}
+    output:
+      schema:
+        ref: {type: string, required: true}
+        base_sha: {type: string, required: true}
+        source_version: {type: string, required: true}
+  - name: get_snapshot
+    kind: read
+    method: GET
+    path: /api/v4/projects/{project_id}/repository/snapshot
+    target_scope: repository
+    permissions: [repository:read]
+    target_bindings: {project_id: "target.key"}
+    input:
+      project_id: {type: int64, required: true}
+      ref: {type: string, required: false, default: main}
+    output:
+      schema:
+        ref: {type: string, required: true}
+        base_sha: {type: string, required: true}
+        files: {type: json, required: true}
+  - name: get_delta
+    kind: read
+    method: GET
+    path: /api/v4/projects/{project_id}/repository/delta
+    target_scope: repository
+    permissions: [repository:read]
+    target_bindings: {project_id: "target.key"}
+    input:
+      project_id: {type: int64, required: true}
+      ref: {type: string, required: false, default: main}
+      paths: {type: string, required: false}
+      exclude: {type: string, required: false}
+      existing: {type: string, required: false}
+    output:
+      schema:
+        ref: {type: string, required: true}
+        base_sha: {type: string, required: true}
+        files: {type: json, required: true}
+  - name: create_commit
+    kind: mutation
+    method: POST
+    path: /api/v4/projects/{project_id}/repository/commits
+    target_scope: repository
+    permissions: [commit:write]
+    target_bindings: {project_id: "target.key"}
+    external_id_field: id
+    idempotency:
+      required: true
+      header: X-Idempotency-Key
+      request_hash: canonical_json
+    reconcile:
+      lookup_operation: get_branch
+      lookup_input: {project_id: project_id, branch: branch}
+      keys: [name]
+      lookup_key_map: {name: branch}
+      result_field: sha
+      on_match: bind_existing
+      unique: true
+    input:
+      project_id: {type: int64, required: true}
+      branch: {type: string, required: true}
+      start_branch: {type: string, required: false}
+      commit_message: {type: string, required: true}
+      actions:
+        type: array<json>
+        required: true
+    output: {entity: commit}
+  - name: list_merge_requests
+    kind: read
+    method: GET
+    path: /api/v4/projects/{project_id}/merge_requests
+    target_scope: repository
+    permissions: [merge_request:read]
+    target_bindings: {project_id: "target.key"}
+    input:
+      project_id: {type: int64, required: true}
+      state: {type: enum, values: [opened, merged, closed], required: false}
+    output:
+      entity: merge_request
+      list: true
+  - name: create_merge_request
+    kind: mutation
+    method: POST
+    path: /api/v4/projects/{project_id}/merge_requests
+    target_scope: repository
+    permissions: [merge_request:write]
+    target_bindings: {project_id: "target.key"}
+    external_id_field: iid
+    idempotency:
+      required: true
+      header: X-Idempotency-Key
+      request_hash: canonical_json
+    reconcile:
+      lookup_operation: list_merge_requests
+      lookup_input: {project_id: project_id, state: opened}
+      keys: [source_branch, target_branch]
+      result_field: iid
+      unique: true
+    input:
+      project_id: {type: int64, required: true}
+      source_branch: {type: string, required: true}
+      target_branch: {type: string, required: true}
+      title: {type: string, required: true}
+      description: {type: string, required: false, default: ""}
+    output: {entity: merge_request}
+  - name: merge_merge_request
+    kind: mutation
+    method: PUT
+    path: /api/v4/projects/{project_id}/merge_requests/{iid}/merge
+    target_scope: repository
+    permissions: [merge_request:merge]
+    target_bindings: {project_id: "target.key"}
+    external_id_field: iid
+    idempotency:
+      required: true
+      header: X-Idempotency-Key
+      request_hash: canonical_json
+    reconcile:
+      lookup_operation: list_merge_requests
+      lookup_input: {project_id: project_id, state: merged}
+      keys: [iid]
+      result_field: iid
+      unique: true
+    input:
+      project_id: {type: int64, required: true}
+      iid: {type: int64, required: true}
+    output:
+      schema:
+        iid: {type: int64, required: true, source: input}
+        state: {type: string, required: true}
+        merged_at: {type: timestamp, required: true}

@@ -1,0 +1,32 @@
+[package]
+name = "pemo-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+pemo-connector-sdk = { path = "../pemo-connector-sdk" }
+pemo-core = { path = "../pemo-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.11"
+
+[dev-dependencies]
+pemo-connector-build = { path = "../pemo-connector-build" }
+pemo-connector-example = { path = "../pemo-connector-example" }
+pemo-connectors = { path = "../pemo-connectors" }
+pemo-mocks = { path = "../pemo-mocks" }
+pemo-orchestrator = { path = "../pemo-orchestrator" }
+postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[[bin]]
+name = "pemo-runner"
+path = "src/main.rs"
+
+[lib]
+name = "pemo_runner"
+path = "src/lib.rs"

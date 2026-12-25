@@ -1,0 +1,11 @@
+{
+  "baseUrl": "https://jira.example.com",
+  "version": "9.4.17",
+  "versionNumbers": [9, 4, 17],
+  "deploymentType": "Server",
+  "buildNumber": 940017,
+  "buildDate": "2024-02-12T00:00:00.000+0300",
+  "databaseBuildNumber": 940017,
+  "scmInfo": "2c0a67f2e46e8da6314dfb6924a27d936e4fcedf",
+  "serverTitle": "Jira"
+}

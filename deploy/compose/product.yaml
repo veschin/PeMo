@@ -1,0 +1,233 @@
+name: pemo
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pemo
+      POSTGRES_PASSWORD: pemo
+      POSTGRES_DB: pemo
+    volumes:
+      - pemo-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U pemo -d pemo"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+    cpus: 0.13
+    mem_limit: 96m
+    pids_limit: 64
+    networks:
+      - pemo
+
+  mock-suite:
+    image: pemo-mocks:dev
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "65534:65534"
+    ports:
+      - "18081:8080"
+    cpus: 0.06
+    mem_limit: 64m
+    pids_limit: 48
+    restart: unless-stopped
+    networks:
+      pemo:
+        aliases:
+          - mock-gitlab
+          - mock-jira
+          - mock-confluence
+          - mock-llm
+          - mock-trivy
+          - mock-svace
+          - mock-rag
+
+  connector-gitlab:
+    image: pemo-connectors:dev
+    command: ["/usr/local/bin/connector-gitlab"]
+    environment:
+      DATABASE_URL: postgres://pemo:pemo@postgres:5432/pemo
+      PEMO_CONNECTOR_ADDR: 0.0.0.0:8080
+      PEMO_BASE_URL: http://mock-gitlab:8080
+      PEMO_UPSTREAM_TOKEN: pemo-fixture-token
+      PEMO_INTERNAL_SECRET: pemo-dev-secret
+      PEMO_TRIGGER_TOKEN: pemo-trigger-token
+      PEMO_TELEMETRY_FILE: /tmp/telemetry.jsonl
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mock-suite:
+        condition: service_started
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "65534:65534"
+    cpus: 0.05
+    mem_limit: 64m
+    pids_limit: 32
+    networks:
+      pemo:
+        aliases:
+          - connector-gitlab
+
+  connector-llm:
+    image: pemo-connectors:dev
+    command: ["/usr/local/bin/connector-llm"]
+    environment:
+      DATABASE_URL: postgres://pemo:pemo@postgres:5432/pemo
+      PEMO_CONNECTOR_ADDR: 0.0.0.0:8080
+      PEMO_BASE_URL: http://mock-llm:8080
+      PEMO_UPSTREAM_TOKEN: pemo-fixture-token
+      PEMO_INTERNAL_SECRET: pemo-dev-secret
+      PEMO_TRIGGER_TOKEN: pemo-trigger-token
+      PEMO_TELEMETRY_FILE: /tmp/telemetry.jsonl
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mock-suite:
+        condition: service_started
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "65534:65534"
+    cpus: 0.05
+    mem_limit: 64m
+    pids_limit: 32
+    networks:
+      pemo:
+        aliases:
+          - connector-llm
+
+  orchestrator:
+    image: pemo-orchestrator:dev
+    environment:
+      DATABASE_URL: postgres://pemo:pemo@postgres:5432/pemo
+      PEMO_EXECUTOR: local
+      PEMO_STUB_RUNNER_BIN: /usr/local/bin/pemo-runner
+      PEMO_ORCHESTRATOR_ADDR: 0.0.0.0:9000
+      PEMO_CONNECTOR_GITLAB_URL: http://connector-gitlab:8080
+      PEMO_CONNECTOR_LLM_URL: http://connector-llm:8080
+      PEMO_RECIPE: llm-docs
+      PEMO_INTERNAL_SECRET: pemo-dev-secret
+      PEMO_TRIGGER_TOKEN: pemo-trigger-token
+      PEMO_RUNTIME_CLASS: pemo-sandbox
+      PEMO_TELEMETRY_FILE: /tmp/runner-telemetry.jsonl
+    ports:
+      - "19000:9000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      connector-gitlab:
+        condition: service_started
+      connector-llm:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "65534:65534"
+    cpus: 0.15
+    mem_limit: 128m
+    pids_limit: 64
+    networks:
+      pemo:
+        aliases:
+          - orchestrator
+
+  scheduler:
+    image: pemo-orchestrator:dev
+    entrypoint: ["/usr/local/bin/pemo-trigger"]
+    environment:
+      PEMO_RECIPE: llm-docs
+      PEMO_SCHEDULE: "0 2 * * *"
+      PEMO_ORCHESTRATOR_URL: http://orchestrator:9000
+      PEMO_CONNECTOR_GITLAB_URL: http://connector-gitlab:8080
+      PEMO_INTERNAL_SECRET: pemo-dev-secret
+      PEMO_TRIGGER_TOKEN: pemo-trigger-token
+    depends_on:
+      orchestrator:
+        condition: service_started
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "65534:65534"
+    cpus: 0.02
+    mem_limit: 32m
+    pids_limit: 16
+    networks:
+      - pemo
+
+  scheduler-unit-tests:
+    image: pemo-orchestrator:dev
+    entrypoint: ["/usr/local/bin/pemo-trigger"]
+    environment:
+      PEMO_RECIPE: unit-tests
+      PEMO_SCHEDULE: "0 3 * * *"
+      PEMO_ORCHESTRATOR_URL: http://orchestrator:9000
+      PEMO_CONNECTOR_GITLAB_URL: http://connector-gitlab:8080
+      PEMO_INTERNAL_SECRET: pemo-dev-secret
+      PEMO_TRIGGER_TOKEN: pemo-trigger-token
+      PEMO_SERVICE_MAPPINGS: "orders-service=101,payments-api=102"
+    depends_on:
+      orchestrator:
+        condition: service_started
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "65534:65534"
+    cpus: 0.02
+    mem_limit: 32m
+    pids_limit: 16
+    networks:
+      - pemo
+
+  scheduler-languages:
+    image: pemo-orchestrator:dev
+    entrypoint: ["/usr/local/bin/pemo-trigger"]
+    environment:
+      PEMO_RECIPE: llm-docs
+      PEMO_SCHEDULE: "0 4 * * *"
+      PEMO_ORCHESTRATOR_URL: http://orchestrator:9000
+      PEMO_CONNECTOR_GITLAB_URL: http://connector-gitlab:8080
+      PEMO_INTERNAL_SECRET: pemo-dev-secret
+      PEMO_TRIGGER_TOKEN: pemo-trigger-token
+      PEMO_REPOS: '[{"project_id":101,"service":"orders-service","language":"python"},{"project_id":102,"service":"payments-api","language":"java"},{"project_id":103,"service":"web-console","language":"js-ts"},{"project_id":104,"service":"ledger-core","language":"rust"},{"project_id":105,"service":"inventory-api","language":"go"},{"project_id":106,"service":"billing-gem","language":"ruby"}]'
+    depends_on:
+      orchestrator:
+        condition: service_started
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "65534:65534"
+    cpus: 0.02
+    mem_limit: 32m
+    pids_limit: 16
+    networks:
+      - pemo
+
+volumes:
+  pemo-postgres:
+
+networks:
+  pemo:
+    name: pemo

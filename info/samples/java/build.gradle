@@ -1,0 +1,165 @@
+String getSystemOrProjectOrDefault(key, defaultValue) {
+    System.getenv().getOrDefault(key, project.hasProperty(key) ? project[key] : defaultValue)
+}
+
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version "${springBootVersion}"
+    id "org.sonarqube" version "${sonarVersion}"
+    id 'io.spring.dependency-management' version "${dependencyManagementVersion}"
+    id 'com.google.cloud.tools.jib' version "${jibPluginVersion}"
+    id "jacoco"
+    id 'checkstyle'
+}
+
+group = 'com.example.versions.service'
+def baseVersion = '1.0.0-SNAPSHOT'
+version = getSystemOrProjectOrDefault('JIB_TAG', "$baseVersion")
+
+configurations {
+    compileOnly {
+        extendsFrom annotationProcessor
+    }
+}
+
+repositories {
+    maven {
+        url getSystemOrProjectOrDefault('MAVEN_RESOLVE_REPO', 'https://nexus.example.com/repository/erir/')
+        credentials {
+            username getSystemOrProjectOrDefault('MAVEN_RESOLVE_USER', '')
+            password getSystemOrProjectOrDefault('MAVEN_RESOLVE_PASSWORD', '')
+        }
+    }
+}
+
+bootJar {
+    archiveFileName = "${project.name}.jar"
+
+    manifest {
+        attributes(
+                'Built-By': System.properties['user.name'],
+                'Build-Timestamp': new Date(),
+                'Build-Revision': project['version'],
+                'Created-By': "Gradle ${gradle.gradleVersion}",
+                'Build-Jdk': "${System.properties['java.version']} (${System.properties['java.vendor']} ${System.properties['java.vm.version']})",
+                'Build-OS': "${System.properties['os.name']} ${System.properties['os.arch']} ${System.properties['os.version']}"
+        )
+    }
+}
+
+dependencyManagement {
+    imports {
+        mavenBom "org.springframework.cloud:spring-cloud-dependencies:${springCloudVersion}"
+    }
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+    implementation 'org.springframework.boot:spring-boot-starter-cache'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+
+    implementation 'org.springframework.security:spring-security-core'
+    implementation 'org.springframework:spring-web'
+    implementation 'org.springframework:spring-context'
+    implementation "org.springframework.cloud:spring-cloud-starter-openfeign:${openFeign}"
+    implementation "io.github.openfeign:feign-jackson:${feignJackson}"
+    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonVersion}")
+    implementation("com.fasterxml.jackson.core:jackson-databind:${jacksonVersion}")
+    implementation("org.apache.tomcat.embed:tomcat-embed-core:${tomcatEmbedCore}")
+
+    implementation "commons-io:commons-io:2.18.0"
+    implementation "commons-fileupload:commons-fileupload:${commonsFileupload}"
+    implementation("org.bouncycastle:bcprov-jdk18on:1.85")
+
+    annotationProcessor 'org.springframework.boot:spring-boot-configuration-processor'
+
+    testImplementation "junit:junit:${junitVersion}"
+
+    annotationProcessor "org.mapstruct:mapstruct-processor:${mapstructVersion}"
+    annotationProcessor "org.projectlombok:lombok:${lombokVersion}"
+    annotationProcessor "org.projectlombok:lombok-mapstruct-binding:${lombokMapstructBindingVersion}"
+    implementation "org.mapstruct:mapstruct:${mapstructVersion}"
+
+    implementation "org.yaml:snakeyaml:${snakeyaml}"
+    implementation "com.auth0:java-jwt:${javaJwtVersion}"
+
+    implementation "org.springdoc:springdoc-openapi-starter-webmvc-ui:${swagger}"
+
+    implementation "io.micrometer:micrometer-registry-prometheus:${prometheus}"
+
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+    implementation 'org.springframework.security:spring-security-oauth2-resource-server'
+    implementation 'org.springframework.security:spring-security-oauth2-jose'
+}
+
+sonarqube {
+    properties {
+        property 'sonar.core.codeCoveragePlugin', 'jacoco'
+        property 'sonar.exclusions', '/modules/*, /config/*, **/domain/*'
+        property "sonar.qualitygate.wait", "true"
+    }
+}
+
+tasks.named('checkstyleMain') {
+    maxWarnings = 0
+}
+
+tasks.named('checkstyleTest') {
+    maxWarnings = Integer.MAX_VALUE
+}
+
+
+checkstyle {
+    checkstyleTest.enabled = false
+    checkstyleMain.source = 'src/main/java'
+    maxWarnings = 0
+}
+
+test {
+    useJUnitPlatform()
+    finalizedBy jacocoTestReport
+}
+
+jacocoTestReport {
+    reports {
+        xml.required = true
+        xml.outputLocation = file("${buildDir}/reports/jacoco.xml")
+    }
+
+    dependsOn test
+}
+
+jib {
+    from {
+        image = getSystemOrProjectOrDefault("JIB_FROM_IMAGE", "gitlab.example.com:4567/demo/ci-templates/openjre:17.0.6-temurin-22.04.0-ubuntu")
+        auth {
+            username = getSystemOrProjectOrDefault("PULL_REGISTRY_USER", "")
+            password = getSystemOrProjectOrDefault("PULL_REGISTRY_PASSWORD", "")
+        }
+    }
+    to {
+        image = getSystemOrProjectOrDefault("JIB_TO_IMAGE_BASE",
+                "gitlab.example.com:4567/demo/versions-service") + ":$version"
+        auth {
+            username = getSystemOrProjectOrDefault("PUSH_REGISTRY_USER", "")
+            password = getSystemOrProjectOrDefault("PUSH_REGISTRY_PASSWORD", "")
+        }
+    }
+    container {
+        entrypoint = ["sh", "/entrypoint.sh"]
+        ports = ["8080"]
+        environment = [
+                SPRING_OUTPUT_ANSI_ENABLED: "ALWAYS",
+                JHIPSTER_SLEEP            : "0"
+        ]
+        creationTime = "USE_CURRENT_TIMESTAMP"
+        user = 1000
+    }
+    extraDirectories {
+        paths = file("src/main/docker/jib")
+        permissions = ["/entrypoint.sh": "755"]
+    }
+}

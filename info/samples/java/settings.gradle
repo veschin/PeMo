@@ -1,0 +1,13 @@
+pluginManagement {
+    repositories {
+        maven {
+            url = System.getenv('MAVEN_RESOLVE_REPO') ?: 'https://nexus.example.com/repository/erir/'
+            credentials {
+                username = System.getenv('MAVEN_RESOLVE_USER') ?: ''
+                password = System.getenv('MAVEN_RESOLVE_PASSWORD') ?: ''
+            }
+        }
+    }
+}
+
+rootProject.name = 'versions-service'

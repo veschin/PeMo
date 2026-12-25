@@ -1,0 +1,32 @@
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "session"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+env_files = ["tests/.test.env"]
+pythonpath = [
+    ".",
+    "src",
+    "tests",
+]
+addopts = [
+    "-vv",
+    "--cov=src",
+    "--cov-report=xml:coverage.xml",
+    "--durations=10",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::FutureWarning",
+]
+
+[tool.coverage.run]
+omit = [
+    "-vv",
+    "src/main.py",
+    "src/brokers/*",
+    "src/clickhouse/*",
+    "src/ml/predictors/onnx.py",
+]
+
+[tool.coverage.report]
+fail_under = 80

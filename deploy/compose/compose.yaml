@@ -1,0 +1,33 @@
+name: pemo-mocks
+services:
+  mock-suite:
+    image: pemo-mocks:dev
+    build:
+      context: ../..
+      dockerfile: deploy/images/mock.Dockerfile
+    ports:
+      - "18080:8080"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "65534:65534"
+    cpus: 0.25
+    mem_limit: 256m
+    pids_limit: 64
+    restart: unless-stopped
+    stop_grace_period: 1s
+    networks:
+      pemo-mocks:
+        aliases:
+          - mock-gitlab
+          - mock-jira
+          - mock-confluence
+          - mock-llm
+          - mock-trivy
+          - mock-svace
+          - mock-rag
+networks:
+  pemo-mocks:
+    name: pemo-mocks

@@ -1,0 +1,20 @@
+[package]
+name = "pemo-connector-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+serde_yaml = "0.9"
+
+[[bin]]
+name = "pemo-connector-build"
+path = "src/main.rs"
+
+[lib]
+name = "pemo_connector_build"
+path = "src/lib.rs"
+
+[dev-dependencies]
+postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }

@@ -1,0 +1,155 @@
+{
+  "base_url": "http://mock-llm:8080",
+  "contract_version": "1.0.0",
+  "entities": [
+    {
+      "fields": {
+        "choices": {
+          "required": true,
+          "type": "json"
+        },
+        "id": {
+          "required": true,
+          "type": "string"
+        },
+        "model": {
+          "required": false,
+          "type": "string"
+        },
+        "usage": {
+          "required": true,
+          "type": "json"
+        }
+      },
+      "name": "completion",
+      "stable_key": [
+        "id"
+      ]
+    }
+  ],
+  "llm": {
+    "base_url": "http://mock-llm:8080/v1",
+    "budget_source": "job",
+    "model": "pemo-chat",
+    "provider": "llm",
+    "quotas": {
+      "deadline_sec": 900,
+      "max_concurrent": 8,
+      "max_cost_usd": 2.0,
+      "max_tokens_per_job": 200000
+    }
+  },
+  "manifest_version": 1,
+  "name": "llm",
+  "operations": [
+    {
+      "input": {},
+      "kind": "read",
+      "method": "GET",
+      "name": "models",
+      "output": {
+        "list": false,
+        "schema": {
+          "data": {
+            "required": true,
+            "type": "json"
+          },
+          "object": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "path": "/v1/models",
+      "permissions": [
+        "system:read"
+      ],
+      "target_bindings": {},
+      "target_scope": "global"
+    },
+    {
+      "input": {
+        "input": {
+          "required": true,
+          "type": "json"
+        },
+        "model": {
+          "required": true,
+          "type": "string"
+        }
+      },
+      "kind": "read",
+      "method": "POST",
+      "name": "embeddings",
+      "output": {
+        "list": false,
+        "schema": {
+          "data": {
+            "required": true,
+            "type": "json"
+          },
+          "usage": {
+            "required": true,
+            "type": "json"
+          }
+        }
+      },
+      "path": "/v1/embeddings",
+      "permissions": [
+        "embedding:invoke"
+      ],
+      "target_bindings": {},
+      "target_scope": "global"
+    },
+    {
+      "input": {
+        "chat_template_kwargs": {
+          "required": false,
+          "type": "json"
+        },
+        "messages": {
+          "required": true,
+          "type": "array<serde_json::Value>"
+        },
+        "model": {
+          "required": true,
+          "type": "string"
+        },
+        "response_format": {
+          "required": false,
+          "type": "json"
+        },
+        "stream": {
+          "required": false,
+          "type": "bool"
+        },
+        "tools": {
+          "required": false,
+          "type": "array<serde_json::Value>"
+        }
+      },
+      "kind": "read",
+      "method": "POST",
+      "name": "chat_completions",
+      "output": {
+        "entity": "completion",
+        "list": false
+      },
+      "path": "/v1/chat/completions",
+      "permissions": [
+        "llm:invoke"
+      ],
+      "target_bindings": {},
+      "target_scope": "global"
+    }
+  ],
+  "schedule": null,
+  "sync": {
+    "allow_empty_full_snapshot": false,
+    "cursor_field": null,
+    "inputs": {},
+    "mode": "incremental",
+    "page_size": 100,
+    "targets": []
+  }
+}

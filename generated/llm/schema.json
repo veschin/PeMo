@@ -1,0 +1,142 @@
+{
+  "$defs": {
+    "chat_completions_input": {
+      "additionalProperties": false,
+      "properties": {
+        "chat_template_kwargs": {},
+        "messages": {
+          "items": {},
+          "type": "array"
+        },
+        "model": {
+          "type": "string"
+        },
+        "response_format": {},
+        "stream": {
+          "type": "boolean"
+        },
+        "tools": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "required": [
+        "messages",
+        "model"
+      ],
+      "type": "object"
+    },
+    "completion": {
+      "additionalProperties": false,
+      "properties": {
+        "choices": {},
+        "id": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "usage": {}
+      },
+      "required": [
+        "choices",
+        "id",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "embeddings_input": {
+      "additionalProperties": false,
+      "properties": {
+        "input": {},
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "model"
+      ],
+      "type": "object"
+    },
+    "embeddings_output": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {},
+        "usage": {}
+      },
+      "required": [
+        "data",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "models_input": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "models_output": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {},
+        "object": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "object"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "llm connector contract v1.0.0",
+  "type": "object",
+  "x-operations": [
+    {
+      "input": {
+        "$ref": "#/$defs/chat_completions_input"
+      },
+      "kind": "read",
+      "method": "POST",
+      "output": {
+        "$ref": "#/$defs/completion"
+      },
+      "path": "/v1/chat/completions",
+      "permissions": [
+        "llm:invoke"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/embeddings_input"
+      },
+      "kind": "read",
+      "method": "POST",
+      "output": {
+        "$ref": "#/$defs/embeddings_output"
+      },
+      "path": "/v1/embeddings",
+      "permissions": [
+        "embedding:invoke"
+      ]
+    },
+    {
+      "input": {
+        "$ref": "#/$defs/models_input"
+      },
+      "kind": "read",
+      "method": "GET",
+      "output": {
+        "$ref": "#/$defs/models_output"
+      },
+      "path": "/v1/models",
+      "permissions": [
+        "system:read"
+      ]
+    }
+  ]
+}

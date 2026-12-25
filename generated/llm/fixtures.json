@@ -1,0 +1,16 @@
+{
+  "connector": "llm",
+  "contract_version": "1.0.0",
+  "entities": {
+    "completion": {
+      "choices": {
+        "fixture": true
+      },
+      "id": "fixture",
+      "model": "fixture",
+      "usage": {
+        "fixture": true
+      }
+    }
+  }
+}

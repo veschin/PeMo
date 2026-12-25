@@ -1,0 +1,48 @@
+{
+  "connector": "gitlab",
+  "contract_version": "1.0.0",
+  "entities": {
+    "branch": {
+      "name": "fixture",
+      "project_id": 101,
+      "sha": "fixture",
+      "short_id": "fixture"
+    },
+    "commit": {
+      "actions": {
+        "fixture": true
+      },
+      "branch": "main",
+      "id": "fixture",
+      "project_id": 101
+    },
+    "merge_request": {
+      "description": "fixture",
+      "id": 1,
+      "iid": 1,
+      "merged_at": "2026-01-01T00:00:00Z",
+      "project_id": 101,
+      "sha": "fixture",
+      "source_branch": "main",
+      "state": "opened",
+      "target_branch": "main",
+      "title": "fixture",
+      "web_url": "http://mock-gitlab:8080/demo/fixture"
+    },
+    "project": {
+      "archived": false,
+      "default_branch": "main",
+      "id": 1,
+      "name": "fixture",
+      "path_with_namespace": "README.md",
+      "web_url": "http://mock-gitlab:8080/demo/fixture"
+    },
+    "repository_file": {
+      "content": "fixture",
+      "file_path": "README.md",
+      "last_commit_id": "fixture",
+      "project_id": 101,
+      "ref": "fixture"
+    }
+  }
+}

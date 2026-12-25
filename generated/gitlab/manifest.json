@@ -1,0 +1,704 @@
+{
+  "base_url": "http://mock-gitlab:8080",
+  "contract_version": "1.0.0",
+  "entities": [
+    {
+      "fields": {
+        "archived": {
+          "required": true,
+          "type": "bool"
+        },
+        "default_branch": {
+          "required": true,
+          "type": "string"
+        },
+        "id": {
+          "required": true,
+          "type": "int64"
+        },
+        "name": {
+          "required": true,
+          "type": "string"
+        },
+        "path_with_namespace": {
+          "required": true,
+          "type": "string"
+        },
+        "web_url": {
+          "required": true,
+          "type": "string"
+        }
+      },
+      "name": "project",
+      "stable_key": [
+        "id"
+      ]
+    },
+    {
+      "fields": {
+        "name": {
+          "required": true,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "source": "target",
+          "target_path": "key",
+          "type": "int64"
+        },
+        "sha": {
+          "required": true,
+          "type": "string",
+          "wire_path": "commit.id"
+        },
+        "short_id": {
+          "required": true,
+          "type": "string",
+          "wire_path": "commit.short_id"
+        }
+      },
+      "name": "branch",
+      "stable_key": [
+        "project_id",
+        "name"
+      ]
+    },
+    {
+      "fields": {
+        "content": {
+          "required": true,
+          "type": "string"
+        },
+        "file_path": {
+          "required": true,
+          "type": "string"
+        },
+        "last_commit_id": {
+          "required": true,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "source": "target",
+          "target_path": "key",
+          "type": "int64"
+        },
+        "ref": {
+          "required": true,
+          "source": "input",
+          "type": "string"
+        }
+      },
+      "name": "repository_file",
+      "stable_key": [
+        "project_id",
+        "file_path",
+        "ref"
+      ]
+    },
+    {
+      "fields": {
+        "description": {
+          "required": false,
+          "source": "input",
+          "type": "string"
+        },
+        "id": {
+          "required": true,
+          "type": "int64"
+        },
+        "iid": {
+          "required": true,
+          "type": "int64"
+        },
+        "merged_at": {
+          "required": false,
+          "type": "timestamp"
+        },
+        "project_id": {
+          "required": true,
+          "source": "target",
+          "target_path": "key",
+          "type": "int64"
+        },
+        "sha": {
+          "required": true,
+          "type": "string"
+        },
+        "source_branch": {
+          "required": true,
+          "type": "string"
+        },
+        "state": {
+          "required": true,
+          "type": "enum",
+          "values": [
+            "opened",
+            "merged",
+            "closed"
+          ]
+        },
+        "target_branch": {
+          "required": true,
+          "type": "string"
+        },
+        "title": {
+          "required": false,
+          "source": "input",
+          "type": "string"
+        },
+        "web_url": {
+          "required": true,
+          "type": "string"
+        }
+      },
+      "name": "merge_request",
+      "stable_key": [
+        "project_id",
+        "iid"
+      ]
+    },
+    {
+      "fields": {
+        "actions": {
+          "required": true,
+          "type": "json"
+        },
+        "branch": {
+          "required": true,
+          "type": "string"
+        },
+        "id": {
+          "required": true,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "source": "target",
+          "target_path": "key",
+          "type": "int64"
+        }
+      },
+      "name": "commit",
+      "stable_key": [
+        "project_id",
+        "id"
+      ]
+    }
+  ],
+  "llm": null,
+  "manifest_version": 1,
+  "name": "gitlab",
+  "operations": [
+    {
+      "input": {},
+      "kind": "read",
+      "method": "GET",
+      "name": "version",
+      "output": {
+        "list": false,
+        "schema": {
+          "enterprise": {
+            "required": true,
+            "type": "bool"
+          },
+          "revision": {
+            "required": true,
+            "type": "string"
+          },
+          "version": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "path": "/api/v4/version",
+      "permissions": [
+        "system:read"
+      ],
+      "target_bindings": {},
+      "target_scope": "global"
+    },
+    {
+      "input": {},
+      "kind": "read",
+      "method": "GET",
+      "name": "list_projects",
+      "output": {
+        "entity": "project",
+        "list": true
+      },
+      "path": "/api/v4/projects",
+      "permissions": [
+        "project:read"
+      ],
+      "target_bindings": {},
+      "target_scope": "global"
+    },
+    {
+      "input": {
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        }
+      },
+      "kind": "read",
+      "method": "GET",
+      "name": "get_project",
+      "output": {
+        "entity": "project",
+        "list": false
+      },
+      "path": "/api/v4/projects/{project_id}",
+      "permissions": [
+        "project:read"
+      ],
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "input": {
+        "branch": {
+          "required": true,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        }
+      },
+      "kind": "read",
+      "method": "GET",
+      "name": "get_branch",
+      "output": {
+        "entity": "branch",
+        "list": false
+      },
+      "path": "/api/v4/projects/{project_id}/repository/branches/{branch}",
+      "permissions": [
+        "branch:read"
+      ],
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "input": {
+        "file_path": {
+          "required": true,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        },
+        "ref": {
+          "default": "main",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "kind": "read",
+      "method": "GET",
+      "name": "get_file",
+      "output": {
+        "entity": "repository_file",
+        "list": false
+      },
+      "path": "/api/v4/projects/{project_id}/repository/files/{file_path}",
+      "permissions": [
+        "repository:read"
+      ],
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "input": {
+        "exclude": {
+          "required": false,
+          "type": "string"
+        },
+        "paths": {
+          "required": false,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        },
+        "ref": {
+          "default": "main",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "kind": "read",
+      "method": "GET",
+      "name": "get_source_version",
+      "output": {
+        "list": false,
+        "schema": {
+          "base_sha": {
+            "required": true,
+            "type": "string"
+          },
+          "ref": {
+            "required": true,
+            "type": "string"
+          },
+          "source_version": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "path": "/api/v4/projects/{project_id}/repository/source_version",
+      "permissions": [
+        "repository:read"
+      ],
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "input": {
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        },
+        "ref": {
+          "default": "main",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "kind": "read",
+      "method": "GET",
+      "name": "get_snapshot",
+      "output": {
+        "list": false,
+        "schema": {
+          "base_sha": {
+            "required": true,
+            "type": "string"
+          },
+          "files": {
+            "required": true,
+            "type": "json"
+          },
+          "ref": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "path": "/api/v4/projects/{project_id}/repository/snapshot",
+      "permissions": [
+        "repository:read"
+      ],
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "input": {
+        "exclude": {
+          "required": false,
+          "type": "string"
+        },
+        "existing": {
+          "required": false,
+          "type": "string"
+        },
+        "paths": {
+          "required": false,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        },
+        "ref": {
+          "default": "main",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "kind": "read",
+      "method": "GET",
+      "name": "get_delta",
+      "output": {
+        "list": false,
+        "schema": {
+          "base_sha": {
+            "required": true,
+            "type": "string"
+          },
+          "files": {
+            "required": true,
+            "type": "json"
+          },
+          "ref": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "path": "/api/v4/projects/{project_id}/repository/delta",
+      "permissions": [
+        "repository:read"
+      ],
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "external_id_field": "id",
+      "idempotency": {
+        "header": "X-Idempotency-Key",
+        "request_hash": "canonical_json",
+        "required": true
+      },
+      "input": {
+        "actions": {
+          "required": true,
+          "type": "array<serde_json::Value>"
+        },
+        "branch": {
+          "required": true,
+          "type": "string"
+        },
+        "commit_message": {
+          "required": true,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        },
+        "start_branch": {
+          "required": false,
+          "type": "string"
+        }
+      },
+      "kind": "mutation",
+      "method": "POST",
+      "name": "create_commit",
+      "output": {
+        "entity": "commit",
+        "list": false
+      },
+      "path": "/api/v4/projects/{project_id}/repository/commits",
+      "permissions": [
+        "commit:write"
+      ],
+      "reconcile": {
+        "keys": [
+          "name"
+        ],
+        "lookup_input": {
+          "branch": "branch",
+          "project_id": "project_id"
+        },
+        "lookup_key_map": {
+          "name": "branch"
+        },
+        "lookup_operation": "get_branch",
+        "on_match": "bind_existing",
+        "result_field": "sha",
+        "unique": true
+      },
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "input": {
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        },
+        "state": {
+          "required": false,
+          "type": "enum",
+          "values": [
+            "opened",
+            "merged",
+            "closed"
+          ]
+        }
+      },
+      "kind": "read",
+      "method": "GET",
+      "name": "list_merge_requests",
+      "output": {
+        "entity": "merge_request",
+        "list": true
+      },
+      "path": "/api/v4/projects/{project_id}/merge_requests",
+      "permissions": [
+        "merge_request:read"
+      ],
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "external_id_field": "iid",
+      "idempotency": {
+        "header": "X-Idempotency-Key",
+        "request_hash": "canonical_json",
+        "required": true
+      },
+      "input": {
+        "description": {
+          "default": "",
+          "required": false,
+          "type": "string"
+        },
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        },
+        "source_branch": {
+          "required": true,
+          "type": "string"
+        },
+        "target_branch": {
+          "required": true,
+          "type": "string"
+        },
+        "title": {
+          "required": true,
+          "type": "string"
+        }
+      },
+      "kind": "mutation",
+      "method": "POST",
+      "name": "create_merge_request",
+      "output": {
+        "entity": "merge_request",
+        "list": false
+      },
+      "path": "/api/v4/projects/{project_id}/merge_requests",
+      "permissions": [
+        "merge_request:write"
+      ],
+      "reconcile": {
+        "keys": [
+          "source_branch",
+          "target_branch"
+        ],
+        "lookup_input": {
+          "project_id": "project_id",
+          "state": "opened"
+        },
+        "lookup_key_map": {},
+        "lookup_operation": "list_merge_requests",
+        "on_match": "bind_existing",
+        "result_field": "iid",
+        "unique": true
+      },
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    },
+    {
+      "external_id_field": "iid",
+      "idempotency": {
+        "header": "X-Idempotency-Key",
+        "request_hash": "canonical_json",
+        "required": true
+      },
+      "input": {
+        "iid": {
+          "required": true,
+          "type": "int64"
+        },
+        "project_id": {
+          "required": true,
+          "type": "int64"
+        }
+      },
+      "kind": "mutation",
+      "method": "PUT",
+      "name": "merge_merge_request",
+      "output": {
+        "list": false,
+        "schema": {
+          "iid": {
+            "required": true,
+            "source": "input",
+            "type": "int64"
+          },
+          "merged_at": {
+            "required": true,
+            "type": "timestamp"
+          },
+          "state": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "path": "/api/v4/projects/{project_id}/merge_requests/{iid}/merge",
+      "permissions": [
+        "merge_request:merge"
+      ],
+      "reconcile": {
+        "keys": [
+          "iid"
+        ],
+        "lookup_input": {
+          "project_id": "project_id",
+          "state": "merged"
+        },
+        "lookup_key_map": {},
+        "lookup_operation": "list_merge_requests",
+        "on_match": "bind_existing",
+        "result_field": "iid",
+        "unique": true
+      },
+      "target_bindings": {
+        "project_id": "target.key"
+      },
+      "target_scope": "repository"
+    }
+  ],
+  "schedule": "0 2 * * *",
+  "sync": {
+    "allow_empty_full_snapshot": false,
+    "cursor_field": null,
+    "inputs": {
+      "ref": "main"
+    },
+    "mode": "incremental",
+    "page_size": 100,
+    "targets": [
+      {
+        "inputs": {
+          "ref": "main"
+        },
+        "key": "101",
+        "service": "orders-service",
+        "type": "repository"
+      },
+      {
+        "key": "102",
+        "service": "payments-api",
+        "type": "repository"
+      }
+    ]
+  }
+}

@@ -1,0 +1,172 @@
+recipe_version: 1
+name: unit-tests
+version: 1.0.0
+target:
+  type: repository
+  required_fields: [key, service]
+auto_merge: true
+loop_guard: true
+input_version:
+  algorithm: sha256
+  paths: ["src/**"]
+  output_paths: ["tests/**"]
+budget:
+  max_turns: 4
+  max_tokens: 40000
+  max_cost_usd: 1.0
+  deadline_sec: 600
+pi:
+  enabled: false
+steps:
+  - name: analyze
+    seq: 1
+    kind: connector_read
+    operations:
+      - operation: gitlab.get_delta
+        input: {project_id: "$target.key", ref: "main", paths: "src/**", exclude: "tests/**", existing: "tests/**"}
+    input:
+      type: object
+      properties: {}
+      additionalProperties: false
+    output:
+      type: object
+      required: [base_sha, input_version, files]
+      properties:
+        base_sha: {type: string}
+        input_version: {type: string}
+        files: {type: array}
+  - name: generate
+    seq: 2
+    kind: llm
+    model: pemo-chat
+    fixture_marker: PEMO_UNIT_TESTS_FIXTURE
+    request_messages:
+      - role: user
+        content: "Generate pytest tests for src/app.py of project $target.key at {analyze.input_version}; marker PEMO_UNIT_TESTS_FIXTURE"
+    response_schema:
+      type: object
+      required: [files, summary]
+      properties:
+        files:
+          type: array
+          items:
+            type: object
+            required: [path, content]
+            properties:
+              path: {type: string}
+              content: {type: string}
+        summary: {type: string}
+      additionalProperties: false
+    input:
+      type: object
+      required: [base_sha, input_version]
+      properties:
+        base_sha: {type: string}
+        input_version: {type: string}
+    output:
+      type: object
+      required: [files, summary]
+      properties:
+        files: {type: array}
+        summary: {type: string}
+  - name: verify
+    seq: 3
+    kind: verify
+    check_name: unit_tests_check
+    command: [python3, "-m", "pytest", "tests/test_app.py"]
+    working_dir: /workspace
+    allow_paths: ["tests/**"]
+    env: {PYTHONPATH: src}
+    on_failure: fail
+    broken_source: src/app.py
+    broken_content: |
+      def total(prices):
+          return 0
+    input:
+      type: object
+      required: [files, summary]
+      properties:
+        files: {type: array}
+        summary: {type: string}
+    output:
+      type: object
+      required: [passed, check_name, exit_code, candidate_actions, files, summary, effectiveness]
+      properties:
+        passed: {type: boolean}
+        check_name: {type: string}
+        exit_code: {type: integer}
+        log_artifact: {type: string}
+        candidate_actions: {type: array}
+        files: {type: array}
+        summary: {type: string}
+        effectiveness: {type: object}
+  - name: publish_commit
+    seq: 4
+    kind: mutation
+    operation: gitlab.create_commit
+    idempotency_template: "unit-tests:101:{input_hash}:commit"
+    output_paths: ["tests/**"]
+    input_mapping:
+      project_id: "$target.key"
+      branch: "pemo/unit-tests-{input_hash8}"
+      start_branch: "main"
+      commit_message: "test(unit): add generated tests for orders-service"
+      actions: "{verify.candidate_actions}"
+    input:
+      type: object
+      required: [candidate_actions]
+      properties:
+        candidate_actions: {type: array}
+    output:
+      type: object
+      required: [id, branch, actions]
+      properties:
+        id: {type: string}
+        branch: {type: string}
+        actions: {type: array}
+  - name: publish_mr
+    seq: 5
+    kind: mutation
+    operation: gitlab.create_merge_request
+    idempotency_template: "unit-tests:101:{input_hash}:mr"
+    output_paths: []
+    input_mapping:
+      project_id: "$target.key"
+      source_branch: "{publish_commit.branch}"
+      target_branch: "main"
+      title: "Add generated unit tests for orders-service"
+      description: "Automated unit tests for src/app.py"
+    input:
+      type: object
+      required: [branch]
+      properties:
+        branch: {type: string}
+    output:
+      type: object
+      required: [id, iid, web_url, state, source_branch]
+      properties:
+        id: {type: integer}
+        iid: {type: integer}
+        web_url: {type: string}
+        state: {type: string}
+        source_branch: {type: string}
+  - name: publish_merge
+    seq: 6
+    kind: mutation
+    operation: gitlab.merge_merge_request
+    idempotency_template: "unit-tests:101:{input_hash}:merge"
+    output_paths: []
+    input_mapping:
+      project_id: "$target.key"
+      iid: "{publish_mr.iid}"
+    input:
+      type: object
+      required: [iid]
+      properties:
+        iid: {type: integer}
+    output:
+      type: object
+      required: [state, merged_at]
+      properties:
+        state: {type: string}
+        merged_at: {type: string}

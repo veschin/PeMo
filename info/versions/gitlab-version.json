@@ -1,0 +1,11 @@
+{
+  "version": "18.11.15",
+  "revision": "9035cc7408a",
+  "kas": {
+    "enabled": true,
+    "externalUrl": "ws://gitlab.example.com/-/kubernetes-agent/",
+    "externalK8sProxyUrl": "https://gitlab.example.com/-/kubernetes-agent/k8s-proxy/",
+    "version": "18.11.15"
+  },
+  "enterprise": false
+}

@@ -1,0 +1,227 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pemo-mocks
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: pemo-mocks-quota
+  namespace: pemo-mocks
+spec:
+  hard:
+    requests.cpu: "500m"
+    requests.memory: 512Mi
+    limits.cpu: "500m"
+    limits.memory: 512Mi
+    pods: "4"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: pemo-mocks-limits
+  namespace: pemo-mocks
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+      default:
+        cpu: 250m
+        memory: 256Mi
+      max:
+        cpu: 500m
+        memory: 512Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-suite
+  namespace: pemo-mocks
+  labels:
+    app: mock-suite
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: mock-suite
+  template:
+    metadata:
+      labels:
+        app: mock-suite
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mock-suite
+          image: pemo-mocks:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65534
+            capabilities:
+              drop:
+                - ALL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-gitlab
+  namespace: pemo-mocks
+spec:
+  selector:
+    app: mock-suite
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-jira
+  namespace: pemo-mocks
+spec:
+  selector:
+    app: mock-suite
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-confluence
+  namespace: pemo-mocks
+spec:
+  selector:
+    app: mock-suite
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-llm
+  namespace: pemo-mocks
+spec:
+  selector:
+    app: mock-suite
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-trivy
+  namespace: pemo-mocks
+spec:
+  selector:
+    app: mock-suite
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-svace
+  namespace: pemo-mocks
+spec:
+  selector:
+    app: mock-suite
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-rag
+  namespace: pemo-mocks
+spec:
+  selector:
+    app: mock-suite
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mock-suite-deny-all
+  namespace: pemo-mocks
+spec:
+  podSelector:
+    matchLabels:
+      app: mock-suite
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mock-suite-allow-ingress
+  namespace: pemo-mocks
+spec:
+  podSelector:
+    matchLabels:
+      app: mock-suite
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pemo
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pemo-mocks
+        - podSelector:
+            matchLabels:
+              app: mock-suite
+      ports:
+        - protocol: TCP
+          port: 8080

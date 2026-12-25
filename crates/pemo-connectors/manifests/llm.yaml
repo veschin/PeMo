@@ -1,0 +1,57 @@
+manifest_version: 1
+name: llm
+contract_version: 1.0.0
+base_url: http://mock-llm:8080
+llm:
+  provider: llm
+  model: pemo-chat
+  base_url: http://mock-llm:8080/v1
+  quotas: {max_concurrent: 8, max_tokens_per_job: 200000, max_cost_usd: 2.0, deadline_sec: 900}
+  budget_source: job
+entities:
+  - name: completion
+    stable_key: [id]
+    fields:
+      id: {type: string, required: true}
+      model: {type: string, required: false}
+      choices: {type: json, required: true}
+      usage: {type: json, required: true}
+operations:
+  - name: models
+    kind: read
+    method: GET
+    path: /models
+    target_scope: global
+    permissions: [system:read]
+    input: {}
+    output:
+      schema:
+        object: {type: string, required: true}
+        data: {type: json, required: true}
+  - name: embeddings
+    kind: read
+    method: POST
+    path: /embeddings
+    target_scope: global
+    permissions: [embedding:invoke]
+    input:
+      model: {type: string, required: true}
+      input: {type: json, required: true}
+    output:
+      schema:
+        data: {type: json, required: true}
+        usage: {type: json, required: true}
+  - name: chat_completions
+    kind: read
+    method: POST
+    path: /chat/completions
+    target_scope: global
+    permissions: [llm:invoke]
+    input:
+      model: {type: string, required: true}
+      messages: {type: array<json>, required: true}
+      tools: {type: array<json>, required: false}
+      stream: {type: bool, required: false}
+      response_format: {type: json, required: false}
+      chat_template_kwargs: {type: json, required: false}
+    output: {entity: completion}
