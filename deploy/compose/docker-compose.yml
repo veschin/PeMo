@@ -1,0 +1,153 @@
+# PeMo Blood local Compose stack (hard-capped <= 0.50 vCPU / 512 MiB total, TZ.md §5 / NFR-13)
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pemo
+      POSTGRES_PASSWORD: ${PEMO_PG_PASSWORD:-pemo}
+      POSTGRES_DB: pemo
+    ports:
+      - "127.0.0.1:${PEMO_PG_HOST_PORT:-15432}:5432"
+    volumes:
+      - ../../docs/contracts/storage.sql:/docker-entrypoint-initdb.d/01-storage.sql:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 224M
+          pids: 64
+    networks:
+      - pemo-internal
+
+  mocks:
+    image: pemo/mocks:dev
+    build:
+      context: ../..
+      dockerfile: deploy/images/Dockerfile.blood
+      args:
+        TARGET_ENTRY: pemo_mocks.main
+        TARGET_BIN: pemo-mocks
+    environment:
+      PEMO_MOCK_PORT: "8080"
+    ports:
+      - "127.0.0.1:${PEMO_MOCK_HOST_PORT:-18080}:8080"
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 64M
+          pids: 32
+    networks:
+      pemo-internal:
+        aliases:
+          - mock-gitlab
+          - mock-jira
+          - mock-confluence
+          - mock-llm
+          - mock-trivy
+          - mock-svace
+          - mock-rag
+
+  orchestrator:
+    image: pemo/orchestrator:dev
+    build:
+      context: ../..
+      dockerfile: deploy/images/Dockerfile.blood
+      args:
+        TARGET_ENTRY: pemo_orchestrator.main
+        TARGET_BIN: pemo-orchestrator
+    environment:
+      PEMO_ORCHESTRATOR_PORT: "9000"
+      PEMO_DATABASE_URL: postgres://pemo:pemo@postgres:5432/pemo?sslmode=disable
+      PEMO_INTERNAL_SECRET: ${PEMO_INTERNAL_SECRET:-pemo-dev-secret}
+    ports:
+      - "127.0.0.1:${PEMO_ORCH_HOST_PORT:-19000}:9000"
+    depends_on:
+      - postgres
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 96M
+          pids: 32
+    networks:
+      - pemo-internal
+
+  connector-gitlab:
+    image: pemo/connector:dev
+    build:
+      context: ../..
+      dockerfile: deploy/images/Dockerfile.blood
+      args:
+        TARGET_ENTRY: pemo_connector.main
+        TARGET_BIN: pemo-connector
+    environment:
+      PEMO_CONNECTOR_MODE: gitlab
+      PEMO_CONNECTOR_PORT: "8080"
+      PEMO_DATABASE_URL: postgres://pemo:pemo@postgres:5432/pemo?sslmode=disable
+      PEMO_INTERNAL_SECRET: ${PEMO_INTERNAL_SECRET:-pemo-dev-secret}
+      PEMO_GITLAB_URL: http://mock-gitlab:8080
+      PEMO_GITLAB_TOKEN: ${PEMO_GITLAB_TOKEN:-pemo-fixture-token}
+    depends_on:
+      - postgres
+      - mocks
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.08"
+          memory: 64M
+          pids: 32
+    networks:
+      - pemo-internal
+
+  connector-llm:
+    image: pemo/connector:dev
+    environment:
+      PEMO_CONNECTOR_MODE: llm
+      PEMO_CONNECTOR_PORT: "8080"
+      PEMO_DATABASE_URL: postgres://pemo:pemo@postgres:5432/pemo?sslmode=disable
+      PEMO_INTERNAL_SECRET: ${PEMO_INTERNAL_SECRET:-pemo-dev-secret}
+      PEMO_LLM_BASE_URL: ${PEMO_LLM_BASE_URL:-http://mock-llm:8080/v1}
+      PEMO_LLM_MODEL: ${PEMO_LLM_MODEL:-pemo-chat}
+      PEMO_LLM_API_KEY: ${PEMO_LLM_API_KEY:-pemo-fixture-token}
+    depends_on:
+      - postgres
+      - mocks
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.07"
+          memory: 64M
+          pids: 32
+    networks:
+      - pemo-internal
+
+  runner-llm-docs:
+    image: pemo/runner-llm-docs:dev
+    profiles: ["runner"]
+    build:
+      context: ../..
+      dockerfile: deploy/images/Dockerfile.blood
+      args:
+        TARGET_ENTRY: pemo_runner.main
+        TARGET_BIN: pemo-runner
+    environment:
+      PEMO_RUNNER_MODE: ${PEMO_RUNNER_MODE:-run}
+      PEMO_JOB_ID: ${PEMO_JOB_ID:-}
+      PEMO_JOB_TOKEN: ${PEMO_JOB_TOKEN:-}
+      PEMO_ORCHESTRATOR_URL: http://orchestrator:9000
+      PEMO_CONNECTOR_GITLAB_URL: http://connector-gitlab:8080
+      PEMO_CONNECTOR_LLM_URL: http://connector-llm:8080
+    read_only: true
+    tmpfs:
+      - /workspace:rw,size=64m
+    networks:
+      - pemo-internal
+
+networks:
+  pemo-internal:
+    internal: true

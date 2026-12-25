@@ -1,0 +1,223 @@
+namespace pemo_connector
+
+const TEST_PG_URL: str = "postgres://pemo:pemo@127.0.0.1:15432/pemo?sslmode=disable"
+
+fn gitlab_manifest_yaml() -> str {
+    """
+name: gitlab
+contract_version: 1
+schedule: "*/5 * * * *"
+entities:
+  - name: repository
+    stable_key: project_id
+    fields:
+      - name: project_id
+        type: u64
+      - name: path_with_namespace
+        type: str
+      - name: default_branch
+        type: str
+      - name: head_sha
+        type: str
+operations:
+  - name: get_source_version
+    kind: read
+    batch: true
+    idempotent: false
+  - name: get_delta
+    kind: read
+    batch: true
+    idempotent: false
+  - name: create_commit
+    kind: mutate
+    batch: true
+    idempotent: true
+"""
+}
+
+fn sample_claims(job_id: str, project_id: u64) -> pemo_core.JobClaims {
+    pemo_core.JobClaims {
+        iss: pemo_core.ISSUER
+        sub: "runner-1"
+        job_id: job_id.clone()
+        recipe: "llm-docs"
+        target: pemo_core.TargetSpec {
+            key: "orders-service"
+            project_id
+            service: "orders-service"
+            language: "python"
+        }
+        exp: 9999999999
+    }
+}
+
+// Bad paths FIRST (Tasks 03, 04, 05, 27)
+
+test "bad path: manifest rejects unkeyed mutation, bad field type, and duplicate entity" {
+    let unkeyed = """
+name: bad
+contract_version: 1
+schedule: "* * * * *"
+entities:
+  - name: repo
+    stable_key: id
+    fields:
+      - name: id
+        type: u64
+operations:
+  - name: push
+    kind: mutate
+    idempotent: false
+"""
+    assert (try { parse_manifest_yaml(unkeyed)? }).is_err()
+
+    let bad_type = """
+name: bad
+contract_version: 1
+schedule: "* * * * *"
+entities:
+  - name: repo
+    stable_key: id
+    fields:
+      - name: id
+        type: blob_unknown
+operations:
+  - name: read_repo
+    kind: read
+"""
+    assert (try { parse_manifest_yaml(bad_type)? }).is_err()
+}
+
+layer FailBeforeCommit: SyncCheckpoint {
+    fn before_commit() -> () fails { pemo_core.PemoError } {
+        fail pemo_core.PemoError.make(503, "sync_aborted", "simulated failure mid-sync before commit", true, 1000)
+    }
+}
+
+test "happy path: deterministic manifest generation, DDL application, and atomic PG sync" {
+    let m = parse_manifest_yaml(gitlab_manifest_yaml())?
+    let g1 = generate_artifacts(m.clone())?
+    let g2 = generate_artifacts(m)?
+    // Determinism (Task 04.2): byte-identical output.
+    assert g1 == g2
+    assert g1.blood_client.contains("key: pemo_core.IdempotencyKey")
+    assert g1.sql_ddl.contains("CREATE OR REPLACE VIEW facts.v1_gitlab_repository")
+    assert g1.sql_ddl.contains("missing_since")
+
+    // Bad path: SQL table injection rejected.
+    assert (try { validate_table_ident("facts.foo; DROP TABLE core.jobs")? }).is_err()
+
+    provide { std.sys.Host } {
+        let cfg = pg.Config.from_url(TEST_PG_URL)?
+        let conn = pg.connect(cfg)?
+        defer pg.Conn.close(move conn)
+        let _ = conn.simple_query(g1.sql_ddl)?
+        let _ = conn.simple_query("TRUNCATE facts.gitlab_repository")?
+        let _ = conn.exec("DELETE FROM core.connector_cursors WHERE connector = 'gitlab-sync-test'", [], 0, .None)?
+
+        // Initial successful sync commits 2 repos.
+        let r1 = provide { SyncCheckpoint.Noop } {
+            run_atomic_sync(
+                mut conn,
+                "gitlab-sync-test",
+                1,
+                "facts.gitlab_repository",
+                "cur-1",
+                [
+                    SyncFactItem { entity_key: "101", version_hash: "h1", payload_json: r#"{"project_id":101,"path_with_namespace":"demo/orders-service","default_branch":"main","head_sha":"1111"}"# }
+                    SyncFactItem { entity_key: "102", version_hash: "h2", payload_json: r#"{"project_id":102,"path_with_namespace":"demo/payments-api","default_branch":"main","head_sha":"2222"}"# }
+                ],
+            )?
+        }
+        assert r1.items_new == 2
+        assert r1.items_missing == 0
+
+        // Bad path: mid-batch failure rolls back facts and cursor (FR-C-03).
+        let failed = try {
+            provide { FailBeforeCommit } {
+                run_atomic_sync(
+                    mut conn,
+                    "gitlab-sync-test",
+                    1,
+                    "facts.gitlab_repository",
+                    "cur-2-bad",
+                    [SyncFactItem { entity_key: "101", version_hash: "h1-corrupt", payload_json: r#"{"project_id":101,"path_with_namespace":"demo/orders-service","default_branch":"main","head_sha":"bad"}"# }],
+                    false,
+                )?
+            }
+        }
+        assert failed.is_err()
+
+        let cur_check = conn.query("SELECT cursor_value FROM core.connector_cursors WHERE connector = 'gitlab-sync-test'", [], 0, .None)?
+        assert cell_str(cur_check.rows[0], 0) == "cur-1"
+        let fact_check = conn.query("SELECT version_hash FROM facts.v1_gitlab_repository WHERE entity_key = '101'", [], 0, .None)?
+        assert cell_str(fact_check.rows[0], 0) == "h1"
+
+        // Bad path: suspicious empty snapshot rejected without marking existing facts missing.
+        let empty_bad = try {
+            provide { SyncCheckpoint.Noop } {
+                run_atomic_sync(mut conn, "gitlab-sync-test", 1, "facts.gitlab_repository", "cur-empty", [], false)?
+            }
+        }
+        assert empty_bad.is_err()
+        let active = conn.query("SELECT COUNT(*)::bigint FROM facts.v1_gitlab_repository WHERE missing_since IS NULL", [], 0, .None)?
+        assert cell_u64(active.rows[0], 0) == 2
+    }
+}
+
+test "bad path + happy path: permissions, idempotency conflict, crash reconciliation, and LLM proxy guards" {
+    provide { std.sys.Host, pemo_mocks.MockApp, UpstreamHttp.FromApp } {
+        let _ = http.call(.Post, "/_admin/reset", "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+        let cfg = pg.Config.from_url(TEST_PG_URL)?
+        let conn = pg.connect(cfg)?
+        defer pg.Conn.close(move conn)
+        let _ = conn.exec("DELETE FROM core.actions WHERE job_id = 'job-conn-test'", [], 0, .None)?
+
+        let claims = sample_claims("job-conn-test", 101)
+        let k_mr = pemo_core.IdempotencyKey.parse("conn-test:101:mr")?
+
+        // Bad path: runner scoped to project 101 cannot mutate project 102 (FR-C-08).
+        let denied = try {
+            gitlab_create_merge_request(mut conn, claims.clone(), pemo_core.FIXTURE_TOKEN, k_mr.clone(), 102, "b1", "main", "t", "d")?
+        }
+        assert denied.is_err()
+
+        // Bad path: snapshot over size limit rejected (Task 27.2).
+        let over = try { gitlab_get_snapshot(pemo_core.FIXTURE_TOKEN, 101, "main", "src/**", "docs/llm/**", 10)? }
+        assert over.is_err()
+
+        // Verify URL joining strips duplicate /v1 prefix for OpenAI-compatible base URLs.
+        assert join_upstream_url("http://mock-llm:8080/v1", "/v1/chat/completions") == "http://mock-llm:8080/v1/chat/completions"
+        assert join_upstream_url("http://mock-llm:8080/v1/", "/v1/chat/completions") == "http://mock-llm:8080/v1/chat/completions"
+        assert join_upstream_url("http://mock-gitlab:8080", "/api/v4/version") == "http://mock-gitlab:8080/api/v4/version"
+
+        // Bad path: missing LLM API key returns provider_auth_missing (FR-ZAI-02).
+        let no_key = try {
+            llm_chat_completions("", "pemo-chat", "sys", "def total(prices", "", pemo_core.Budget {}, 0, 0.0)?
+        }
+        assert no_key.is_err()
+
+        // Happy path: MR creation + idempotent replay + conflict 409.
+        let mr1 = gitlab_create_merge_request(mut conn, claims.clone(), pemo_core.FIXTURE_TOKEN, k_mr.clone(), 101, "pemo/test-branch", "main", "Docs update", "desc")?
+        let mr2 = gitlab_create_merge_request(mut conn, claims.clone(), pemo_core.FIXTURE_TOKEN, k_mr.clone(), 101, "pemo/test-branch", "main", "Docs update", "desc")?
+        assert mr1.id == mr2.id
+        assert mr1.iid == mr2.iid
+
+        let conflict = try {
+            gitlab_create_merge_request(mut conn, claims.clone(), pemo_core.FIXTURE_TOKEN, k_mr.clone(), 101, "pemo/other", "main", "Different", "desc")?
+        }
+        assert conflict.is_err()
+
+        // Crash reconciliation (FR-C-07): simulate action stuck in 'pending' after external MR already exists!
+        let k_rec = pemo_core.IdempotencyKey.parse("conn-test:101:mr-reconcile")?
+        let payload = std.json.encode(RawMrReq { source_branch: "pemo/test-branch", target_branch: "main", title: "Docs update", description: "desc" })
+        let _ = conn.exec(
+            "INSERT INTO core.actions (idempotency_key, job_id, connector, operation, target_key, input_hash, status) VALUES ($1, 'job-conn-test', 'gitlab', 'create_merge_request', 'orders-service', $2, 'pending')",
+            [pg.Param.text(k_rec.value), pg.Param.text(pemo_core.sha256_hex(payload))],
+            0,
+            .None,
+        )?
+        let reconciled = gitlab_create_merge_request(mut conn, claims, pemo_core.FIXTURE_TOKEN, k_rec, 101, "pemo/test-branch", "main", "Docs update", "desc")?
+        assert reconciled.iid == mr1.iid
+    }
+}

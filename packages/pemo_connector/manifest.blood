@@ -1,0 +1,212 @@
+namespace pemo_connector
+
+@derive(std.Json, Eq, Show)
+pub struct ManifestField {
+    pub name: str
+    pub field_type: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ManifestEntity {
+    pub name: str
+    pub stable_key: str
+    pub fields: Vec<ManifestField>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ManifestOp {
+    pub name: str
+    pub kind: str
+    pub batch: bool
+    pub idempotent: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ConnectorManifest {
+    pub name: str
+    pub contract_version: u64
+    pub schedule: str
+    pub entities: Vec<ManifestEntity>
+    pub operations: Vec<ManifestOp>
+}
+
+@derive(Eq, Show)
+pub struct GeneratedBundle {
+    pub blood_client: str
+    pub sql_ddl: str
+    pub json_schema: str
+}
+
+fn is_valid_field_type(t: str) -> bool {
+    t == "str" || t == "u64" || t == "i64" || t == "bool" || t == "f64"
+}
+
+fn yaml_req_str(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> str fails { pemo_core.PemoError } {
+    let .Some(n) = doc.get(parent, key) else {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "manifest missing required key: $key")
+    }
+    let .Some(v) = doc.as_str(n) else {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "manifest key is not a string: $key")
+    }
+    let t = v.trim()
+    if t.is_empty() {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "manifest key is empty: $key")
+    }
+    t
+}
+
+fn yaml_opt_bool(doc: yaml.Doc, parent: yaml.NodeId, key: str, default_val: bool) -> bool {
+    let .Some(n) = doc.get(parent, key) else { return default_val }
+    doc.as_bool(n) ?? default_val
+}
+
+pub fn parse_manifest_yaml(raw: str) -> ConnectorManifest fails { pemo_core.PemoError } {
+    let doc = try { yaml.parse(raw)? } catch {
+        _ => fail pemo_core.PemoError.make(422, "invalid_manifest", "YAML syntax error in connector manifest")
+    }
+    let .Some(root) = doc.root_id() else {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "empty YAML manifest")
+    }
+    let name = yaml_req_str(doc, root, "name")?
+    let schedule = yaml_req_str(doc, root, "schedule")?
+    let .Some(cv_node) = doc.get(root, "contract_version") else {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "manifest missing contract_version")
+    }
+    let .Some(contract_version) = doc.as_u64(cv_node) else {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "contract_version must be positive integer")
+    }
+    if contract_version == 0 {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "contract_version must be >= 1")
+    }
+
+    // Parse entities.
+    let .Some(ent_seq) = doc.get(root, "entities") else {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "manifest missing entities list")
+    }
+    let ent_count = doc.child_count(ent_seq)
+    if ent_count == 0 {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "manifest must declare at least one entity")
+    }
+    let entities: Vec<ManifestEntity> = []
+    let seen_entities: Vec<str> = []
+    for i in 0..ent_count {
+        let .Some(en) = doc.at(ent_seq, i) else { continue }
+        let ename = yaml_req_str(doc, en, "name")?
+        if seen_entities.contains(ename) {
+            fail pemo_core.PemoError.make(422, "invalid_manifest", "duplicate entity name: $ename")
+        }
+        seen_entities.push(ename.clone())
+        let skey = yaml_req_str(doc, en, "stable_key")?
+        let .Some(fseq) = doc.get(en, "fields") else {
+            fail pemo_core.PemoError.make(422, "invalid_manifest", "entity $ename missing fields")
+        }
+        let fcount = doc.child_count(fseq)
+        let fields: Vec<ManifestField> = []
+        let has_stable = false
+        for j in 0..fcount {
+            let .Some(fn_node) = doc.at(fseq, j) else { continue }
+            let fname = yaml_req_str(doc, fn_node, "name")?
+            let ftype = yaml_req_str(doc, fn_node, "type")?
+            if !is_valid_field_type(ftype) {
+                fail pemo_core.PemoError.make(422, "invalid_manifest", "unknown field type $ftype on $ename.$fname")
+            }
+            if fname == skey { has_stable = true }
+            fields.push(ManifestField { name: fname, field_type: ftype })
+        }
+        if !has_stable {
+            fail pemo_core.PemoError.make(422, "invalid_manifest", "entity $ename stable_key $skey not found in fields")
+        }
+        entities.push(ManifestEntity { name: ename, stable_key: skey, fields })
+    }
+
+    // Parse operations.
+    let .Some(op_seq) = doc.get(root, "operations") else {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "manifest missing operations list")
+    }
+    let op_count = doc.child_count(op_seq)
+    if op_count == 0 {
+        fail pemo_core.PemoError.make(422, "invalid_manifest", "manifest must declare at least one operation")
+    }
+    let operations: Vec<ManifestOp> = []
+    let seen_ops: Vec<str> = []
+    for i in 0..op_count {
+        let .Some(on) = doc.at(op_seq, i) else { continue }
+        let oname = yaml_req_str(doc, on, "name")?
+        if seen_ops.contains(oname) {
+            fail pemo_core.PemoError.make(422, "invalid_manifest", "duplicate operation name: $oname")
+        }
+        seen_ops.push(oname.clone())
+        let kind = yaml_req_str(doc, on, "kind")?
+        if kind != "read" && kind != "mutate" {
+            fail pemo_core.PemoError.make(422, "invalid_manifest", "invalid operation kind $kind on $oname")
+        }
+        let batch = yaml_opt_bool(doc, on, "batch", false)
+        let idempotent = yaml_opt_bool(doc, on, "idempotent", false)
+        // FR-C-06 / Task 04: unkeyed mutation is forbidden at generation time!
+        if kind == "mutate" && !idempotent {
+            fail pemo_core.PemoError.make(422, "unkeyed_mutation_forbidden", "mutation $oname must declare idempotent: true")
+        }
+        operations.push(ManifestOp { name: oname, kind, batch, idempotent })
+    }
+
+    ConnectorManifest { name, contract_version, schedule, entities, operations }
+}
+
+fn pg_type_of(t: str) -> str {
+    if t == "u64" || t == "i64" { return "BIGINT" }
+    if t == "bool" { return "BOOLEAN" }
+    if t == "f64" { return "DOUBLE PRECISION" }
+    "TEXT"
+}
+
+/// Deterministic byte-identical generator (Task 04: Blood client + PostgreSQL DDL/view + JSON schema).
+pub fn generate_artifacts(m: ConnectorManifest) -> GeneratedBundle fails { pemo_core.PemoError } {
+    // Re-check mutation invariant before emitting any artifact.
+    for op in m.operations {
+        if op.kind == "mutate" && !op.idempotent {
+            fail pemo_core.PemoError.make(422, "unkeyed_mutation_forbidden", "cannot emit unkeyed mutation ${op.name}")
+        }
+    }
+
+    let blood = "// Generated deterministically from connector manifest ${m.name} v${m.contract_version}\nnamespace generated_${m.name}\n\n"
+    let ddl = "-- Generated deterministically from connector manifest ${m.name} v${m.contract_version}\nCREATE SCHEMA IF NOT EXISTS facts;\n\n"
+
+    for ent in m.entities {
+        let tbl = "facts.${m.name}_${ent.name}"
+        let view_name = "facts.v${m.contract_version}_${m.name}_${ent.name}"
+        blood.push("@derive(std.Json, Eq, Show)\npub struct ${ent.name}_fact {\n")
+        for f in ent.fields {
+            blood.push("    pub ${f.name}: ${f.field_type}\n")
+        }
+        blood.push("    pub version_hash: str\n    pub change_kind: str\n    pub missing_since: str\n}\n\n")
+
+        ddl.push("CREATE TABLE IF NOT EXISTS $tbl (\n")
+        ddl.push("    entity_key TEXT PRIMARY KEY,\n")
+        ddl.push("    payload_json JSONB NOT NULL,\n")
+        ddl.push("    version_hash TEXT NOT NULL,\n")
+        ddl.push("    change_kind TEXT NOT NULL CHECK (change_kind IN ('new','changed','unchanged','missing')),\n")
+        ddl.push("    missing_since TIMESTAMPTZ,\n")
+        ddl.push("    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n")
+        ddl.push(");\n\n")
+
+        ddl.push("CREATE OR REPLACE VIEW $view_name AS\nSELECT\n    entity_key,\n")
+        for f in ent.fields {
+            let pt = pg_type_of(f.field_type)
+            ddl.push("    (payload_json->>'${f.name}')::$pt AS ${f.name},\n")
+        }
+        ddl.push("    version_hash,\n    change_kind,\n    missing_since,\n    updated_at\nFROM $tbl;\n\n")
+    }
+
+    blood.push("pub service ${m.name}_client {\n")
+    for op in m.operations {
+        if op.kind == "mutate" {
+            blood.push("    fn ${op.name}(key: pemo_core.IdempotencyKey, payload_json: str) -> str fails { pemo_core.PemoError }\n")
+        } else {
+            blood.push("    fn ${op.name}(query_json: str) -> str fails { pemo_core.PemoError }\n")
+        }
+    }
+    blood.push("}\n")
+
+    let schema = std.json.encode(m)
+    GeneratedBundle { blood_client: blood, sql_ddl: ddl, json_schema: schema }
+}

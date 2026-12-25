@@ -1,0 +1,702 @@
+namespace pemo_orchestrator
+
+pub const MAX_ARTIFACT_BYTES: u64 = 1048576
+pub const MAX_JOB_ARTIFACTS_BYTES: u64 = 16777216
+pub const DEFAULT_LEASE_SEC: u64 = 60
+
+@derive(std.Json, Eq, Show)
+pub struct CreateJobReq {
+    pub recipe: str
+    pub target: pemo_core.TargetSpec
+    pub input_version: str
+    pub image: str = "pemo/runner-llm-docs:dev"
+    pub budget: pemo_core.Budget = pemo_core.Budget {}
+    pub auto_merge: bool = true
+    pub trace_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateJobResp {
+    pub job_id: str
+    pub status: str
+    pub deduped: bool
+    pub job_token: str
+    pub trace_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimReq {
+    pub runner_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimResp {
+    pub job_id: str
+    pub attempt: u64
+    pub lease_owner: str
+    pub status: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobContextResp {
+    pub job_id: str
+    pub recipe: str
+    pub target: pemo_core.TargetSpec
+    pub input_version: str
+    pub auto_merge: bool
+    pub status: str
+    pub attempt: u64
+    pub budget: pemo_core.Budget
+    pub usage: pemo_core.Usage
+    pub trace_id: str
+    pub steps: Vec<pemo_core.StepRecord>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HeartbeatReq {
+    pub runner_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HeartbeatResp {
+    pub ok: bool
+    pub lease_until: str
+    pub cancelled: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SaveStepReq {
+    pub runner_id: str
+    pub step_name: str
+    pub step_order: u64
+    pub input_hash: str
+    pub status: str
+    pub output_json: str = "{}"
+    pub output_hash: str = ""
+    pub artifact_id: str = ""
+    pub error_code: str = ""
+    pub error_message: str = ""
+    pub retryable: bool = false
+    pub tokens_used: u64 = 0
+    pub cost_usd: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompleteReq {
+    pub runner_id: str
+    pub status: str = "completed"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FailReq {
+    pub runner_id: str
+    pub error_code: str
+    pub error_message: str
+    pub retryable: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArtifactReq {
+    pub step_name: str
+    pub media_type: str
+    pub content_base64: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArtifactResp {
+    pub artifact_id: str
+    pub sha256: str
+    pub size_bytes: u64
+}
+
+fn pg_err(e: pg.Error) -> pemo_core.PemoError {
+    match e {
+        pg.Error.Server(err) => {
+            if err.is_unique() {
+                return pemo_core.PemoError.make(409, "conflict", err.message)
+            }
+            pemo_core.PemoError.make(500, "db_error", err.message, true, 500)
+        }
+        _ => pemo_core.PemoError.make(503, "db_unavailable", "PostgreSQL connection or query failed", true, 500)
+    }
+}
+
+fn cell_str(row: Vec<Option<Vec<u8>>>, idx: u64) -> str {
+    if idx >= row.len() { return "" }
+    match row[idx] {
+        .Some(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .None => ""
+    }
+}
+
+fn cell_u64(row: Vec<Option<Vec<u8>>>, idx: u64) -> u64 {
+    let s = cell_str(row, idx)
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed {} => 0
+        std.Overflow {} => 0
+    }
+}
+
+fn cell_f64(row: Vec<Option<Vec<u8>>>, idx: u64) -> f64 {
+    let s = cell_str(row, idx)
+    try { std.num.parse_f64(s)? } catch {
+        std.Malformed {} => 0.0
+    }
+}
+
+pub fn connect_pg(db_url: str) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pemo_core.PemoError } {
+    let cfg = try { pg.Config.from_url(db_url)? } catch { e => fail pg_err(e) }
+    try { pg.connect(cfg)? } catch { e => fail pg_err(e) }
+}
+
+pub fn is_known_recipe(recipe: str) -> bool {
+    recipe == "llm-docs"
+        || recipe == "unit-tests"
+        || recipe == "svace-trivy-java"
+        || recipe == "confluence-rag"
+        || recipe == "jira-backlog"
+        || recipe.starts_with("llm-docs-")
+}
+
+pub fn create_or_dedupe_job(mut conn: pg.Conn, req: CreateJobReq, secret: str, now_sec: i64) -> CreateJobResp needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    if !is_known_recipe(req.recipe) {
+        fail pemo_core.PemoError.make(400, "unknown_recipe", "unknown recipe: ${req.recipe}")
+    }
+    if req.target.key.trim().is_empty() || req.target.project_id == 0 {
+        fail pemo_core.PemoError.make(400, "invalid_target", "target key and project_id are required")
+    }
+    if req.input_version.trim().is_empty() {
+        fail pemo_core.PemoError.make(400, "invalid_input_version", "input_version is required")
+    }
+
+    // Validate pod spec before creating any job (FR-O-02).
+    let job_key_seed = "${req.recipe}:${req.target.key}:${req.input_version}"
+    let job_id = "job-${pemo_core.sha256_hex(job_key_seed)[0..16]}"
+    let pod_spec = build_runner_job_spec(job_id, req.image)
+    validate_k8s_job_spec(pod_spec)?
+
+    let trace_id = if req.trace_id.is_empty() {
+        pemo_core.sha256_hex("trace:$job_key_seed")[0..32].clone()
+    } else {
+        req.trace_id.clone()
+    }
+    let target_json = std.json.encode(req.target)
+    let budget_json = std.json.encode(req.budget)
+    let deadline_sec_str = "${req.budget.deadline_sec}"
+    let auto_merge_str = if req.auto_merge { "true" } else { "false" }
+
+    // Attempt atomic insert with dedupe on (recipe, target_key, input_version).
+    let inserted = try {
+        conn.query(
+            "INSERT INTO core.jobs (job_id, recipe, target_key, target_json, input_version, image, auto_merge, status, budget_json, trace_id, pod_name, deadline_at) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::bool, 'queued', $8::jsonb, $9, $10, NOW() + ($11::bigint * INTERVAL '1 second')) ON CONFLICT (recipe, target_key, input_version) DO NOTHING RETURNING job_id, status, trace_id",
+            [
+                pg.Param.text(job_id)
+                pg.Param.text(req.recipe)
+                pg.Param.text(req.target.key)
+                pg.Param.text(target_json)
+                pg.Param.text(req.input_version)
+                pg.Param.text(req.image)
+                pg.Param.text(auto_merge_str)
+                pg.Param.text(budget_json)
+                pg.Param.text(trace_id)
+                pg.Param.text(pod_spec.job_name)
+                pg.Param.text(deadline_sec_str)
+            ],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+
+    let final_id = job_id.clone()
+    let final_status = "queued"
+    let final_trace = trace_id.clone()
+    let deduped = false
+    if inserted.rows.is_empty() {
+        deduped = true
+        let existing = try {
+            conn.query(
+                "SELECT job_id, status, trace_id FROM core.jobs WHERE recipe = $1 AND target_key = $2 AND input_version = $3",
+                [pg.Param.text(req.recipe), pg.Param.text(req.target.key), pg.Param.text(req.input_version)],
+                0,
+                .None,
+            )?
+        } catch { e => fail pg_err(e) }
+        if !existing.rows.is_empty() {
+            final_id = cell_str(existing.rows[0], 0)
+            final_status = cell_str(existing.rows[0], 1)
+            final_trace = cell_str(existing.rows[0], 2)
+        }
+    }
+
+    let tok = pemo_core.sign_job_token(
+        pemo_core.JobClaims {
+            iss: pemo_core.ISSUER
+            sub: "runner-$final_id"
+            job_id: final_id.clone()
+            recipe: req.recipe.clone()
+            target: req.target.clone()
+            exp: now_sec + 3600
+        },
+        secret,
+    )?
+
+    CreateJobResp {
+        job_id: final_id
+        status: final_status
+        deduped
+        job_token: tok
+        trace_id: final_trace
+    }
+}
+
+pub fn claim_job(mut conn: pg.Conn, job_id: str, runner_id: str, lease_sec: u64 = DEFAULT_LEASE_SEC) -> ClaimResp needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    if runner_id.trim().is_empty() {
+        fail pemo_core.PemoError.make(400, "invalid_runner_id", "runner_id is required")
+    }
+    let qr = try {
+        conn.query(
+            "SELECT status, attempt, max_attempts, (NOW() >= deadline_at)::text FROM core.jobs WHERE job_id = $1",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if qr.rows.is_empty() {
+        fail pemo_core.PemoError.make(404, "job_not_found", "job not found: $job_id")
+    }
+    let st = cell_str(qr.rows[0], 0)
+    let att = cell_u64(qr.rows[0], 1)
+    let max_att = cell_u64(qr.rows[0], 2)
+    let past_deadline = cell_str(qr.rows[0], 3) == "true"
+    if st == "cancelled" {
+        fail pemo_core.PemoError.make(409, "job_cancelled", "job is cancelled")
+    }
+    if past_deadline {
+        fail pemo_core.PemoError.make(409, "deadline_exceeded", "job deadline exceeded")
+    }
+    if st != "queued" {
+        fail pemo_core.PemoError.make(409, "invalid_transition", "job cannot be claimed in status $st")
+    }
+    if att >= max_att {
+        fail pemo_core.PemoError.make(409, "max_attempts_exceeded", "job exhausted max attempts")
+    }
+
+    let lease_str = "$lease_sec"
+    let upd = try {
+        conn.query(
+            "UPDATE core.jobs SET status = 'running', attempt = attempt + 1, lease_owner = $2, lease_until = NOW() + ($3::bigint * INTERVAL '1 second'), updated_at = NOW() WHERE job_id = $1 AND status = 'queued' RETURNING attempt",
+            [pg.Param.text(job_id), pg.Param.text(runner_id), pg.Param.text(lease_str)],
+            0,
+            .None,
+        )?
+    } catch {
+        pg.Error.Server(err) => {
+            if err.is_unique() {
+                fail pemo_core.PemoError.make(409, "target_locked", "another runner already holds target lock", true, 1000)
+            }
+            fail pemo_core.PemoError.make(500, "db_error", err.message, true, 500)
+        }
+        e => fail pg_err(e)
+    }
+    if upd.rows.is_empty() {
+        fail pemo_core.PemoError.make(409, "target_locked", "job already claimed")
+    }
+    ClaimResp {
+        job_id: job_id.clone()
+        attempt: cell_u64(upd.rows[0], 0)
+        lease_owner: runner_id.clone()
+        status: "running"
+    }
+}
+
+pub fn get_job_context(mut conn: pg.Conn, job_id: str) -> JobContextResp needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let jr = try {
+        conn.query(
+            "SELECT job_id, recipe, target_json::text, input_version, auto_merge::text, status, attempt, budget_json::text, usage_json::text, trace_id FROM core.jobs WHERE job_id = $1",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if jr.rows.is_empty() {
+        fail pemo_core.PemoError.make(404, "job_not_found", "job not found: $job_id")
+    }
+    let row = jr.rows[0]
+    let target = try { std.json.decode<pemo_core.TargetSpec>(cell_str(row, 2))? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_state", "invalid target_json")
+    }
+    let budget = try { std.json.decode<pemo_core.Budget>(cell_str(row, 7))? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_state", "invalid budget_json")
+    }
+    let usage = try { std.json.decode<pemo_core.Usage>(cell_str(row, 8))? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_state", "invalid usage_json")
+    }
+
+    let sr = try {
+        conn.query(
+            "SELECT step_name, step_order, input_hash, status, COALESCE(output_json::text, '{}'), COALESCE(output_hash, ''), tokens_used, cost_usd FROM core.job_steps WHERE job_id = $1 ORDER BY step_order ASC, step_name ASC",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    let steps: Vec<pemo_core.StepRecord> = []
+    for srow in sr.rows {
+        steps.push(pemo_core.StepRecord {
+            step_name: cell_str(srow, 0)
+            step_order: cell_u64(srow, 1)
+            input_hash: cell_str(srow, 2)
+            status: cell_str(srow, 3)
+            output_json: cell_str(srow, 4)
+            output_hash: cell_str(srow, 5)
+            tokens_used: cell_u64(srow, 6)
+            cost_usd: cell_f64(srow, 7)
+        })
+    }
+
+    JobContextResp {
+        job_id: cell_str(row, 0)
+        recipe: cell_str(row, 1)
+        target
+        input_version: cell_str(row, 3)
+        auto_merge: cell_str(row, 4) == "true"
+        status: cell_str(row, 5)
+        attempt: cell_u64(row, 6)
+        budget
+        usage
+        trace_id: cell_str(row, 9)
+        steps
+    }
+}
+
+pub fn heartbeat_job(mut conn: pg.Conn, job_id: str, runner_id: str, lease_sec: u64 = DEFAULT_LEASE_SEC) -> HeartbeatResp needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let qr = try {
+        conn.query(
+            "SELECT status, COALESCE(lease_owner, ''), (NOW() >= deadline_at)::text FROM core.jobs WHERE job_id = $1",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if qr.rows.is_empty() { fail pemo_core.PemoError.make(404, "job_not_found", "job not found") }
+    let st = cell_str(qr.rows[0], 0)
+    let owner = cell_str(qr.rows[0], 1)
+    let past = cell_str(qr.rows[0], 2) == "true"
+    if st == "cancelled" { fail pemo_core.PemoError.make(409, "job_cancelled", "job cancelled") }
+    if past { fail pemo_core.PemoError.make(409, "deadline_exceeded", "job deadline exceeded") }
+    if st != "running" || owner != runner_id {
+        fail pemo_core.PemoError.make(409, "lease_lost", "runner does not hold active lease")
+    }
+    let lease_str = "$lease_sec"
+    let upd = try {
+        conn.query(
+            "UPDATE core.jobs SET lease_until = NOW() + ($2::bigint * INTERVAL '1 second'), updated_at = NOW() WHERE job_id = $1 RETURNING lease_until::text",
+            [pg.Param.text(job_id), pg.Param.text(lease_str)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    let lu = if upd.rows.is_empty() { "" } else { cell_str(upd.rows[0], 0) }
+    HeartbeatResp { ok: true, lease_until: lu, cancelled: false }
+}
+
+pub fn save_step(mut conn: pg.Conn, job_id: str, req: SaveStepReq) -> pemo_core.StepRecord needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let out_hash = if req.output_hash.is_empty() { pemo_core.sha256_hex(req.output_json) } else { req.output_hash.clone() }
+    try {
+        conn.tx { mut tx =>
+            let jr = tx.query(
+                "SELECT status, COALESCE(lease_owner, ''), budget_json::text, usage_json::text, (NOW() >= deadline_at)::text FROM core.jobs WHERE job_id = $1 FOR UPDATE",
+                [pg.Param.text(job_id)],
+                0,
+                .None,
+            )?
+            if jr.rows.is_empty() { fail pemo_core.PemoError.make(404, "job_not_found", "job not found") }
+            let st = cell_str(jr.rows[0], 0)
+            let owner = cell_str(jr.rows[0], 1)
+            let past = cell_str(jr.rows[0], 4) == "true"
+            if st == "cancelled" { fail pemo_core.PemoError.make(409, "job_cancelled", "cannot write step after cancel") }
+            if past { fail pemo_core.PemoError.make(409, "deadline_exceeded", "cannot write step past deadline") }
+            if st != "running" || owner != req.runner_id {
+                fail pemo_core.PemoError.make(409, "lease_lost", "runner does not hold active lease")
+            }
+
+            let budget = try { std.json.decode<pemo_core.Budget>(cell_str(jr.rows[0], 2))? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_state", "corrupt budget_json")
+            }
+            let usage = try { std.json.decode<pemo_core.Usage>(cell_str(jr.rows[0], 3))? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_state", "corrupt usage_json")
+            }
+
+            // Check existing completed step for idempotent replay vs mismatch (FR-R-03).
+            let ex = tx.query(
+                "SELECT input_hash, status, COALESCE(output_json::text, '{}'), COALESCE(output_hash, ''), tokens_used, cost_usd FROM core.job_steps WHERE job_id = $1 AND step_name = $2",
+                [pg.Param.text(job_id), pg.Param.text(req.step_name)],
+                0,
+                .None,
+            )?
+            if !ex.rows.is_empty() {
+                let prev_status = cell_str(ex.rows[0], 1)
+                let prev_in = cell_str(ex.rows[0], 0)
+                if prev_status == "completed" {
+                    if prev_in != req.input_hash {
+                        fail pemo_core.PemoError.make(409, "step_input_mismatch", "completed step input_hash mismatch")
+                    }
+                    return pemo_core.StepRecord {
+                        step_name: req.step_name.clone()
+                        step_order: req.step_order
+                        input_hash: prev_in
+                        status: "completed"
+                        output_json: cell_str(ex.rows[0], 2)
+                        output_hash: cell_str(ex.rows[0], 3)
+                        tokens_used: cell_u64(ex.rows[0], 4)
+                        cost_usd: cell_f64(ex.rows[0], 5)
+                    }
+                }
+            }
+
+            // Enforce LLM turn, token, and cost budgets atomically (FR-O-07, FR-R-06).
+            let add_turn: u64 = if req.tokens_used > 0 { 1 } else { 0 }
+            let new_turns = usage.turns + add_turn
+            let new_tokens = usage.tokens + req.tokens_used
+            let new_cost = usage.cost_usd + req.cost_usd
+            if new_turns > budget.max_turns || new_tokens > budget.max_tokens || new_cost > budget.max_cost_usd {
+                fail pemo_core.PemoError.make(422, "budget_exceeded", "job budget exceeded (turns/tokens/cost)")
+            }
+
+            let step_order_s = "${req.step_order}"
+            let tokens_s = "${req.tokens_used}"
+            let cost_s = "${req.cost_usd}"
+            let retry_s = if req.retryable { "true" } else { "false" }
+            let _ = tx.exec(
+                "INSERT INTO core.job_steps (job_id, step_name, step_order, input_hash, status, output_json, output_hash, artifact_id, error_code, error_message, retryable, tokens_used, cost_usd, finished_at) VALUES ($1, $2, $3::int, $4, $5, $6::jsonb, $7, NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''), $11::bool, $12::bigint, $13::double precision, NOW()) ON CONFLICT (job_id, step_name) DO UPDATE SET input_hash = EXCLUDED.input_hash, status = EXCLUDED.status, output_json = EXCLUDED.output_json, output_hash = EXCLUDED.output_hash, artifact_id = EXCLUDED.artifact_id, error_code = EXCLUDED.error_code, error_message = EXCLUDED.error_message, retryable = EXCLUDED.retryable, tokens_used = EXCLUDED.tokens_used, cost_usd = EXCLUDED.cost_usd, finished_at = NOW()",
+                [
+                    pg.Param.text(job_id)
+                    pg.Param.text(req.step_name)
+                    pg.Param.text(step_order_s)
+                    pg.Param.text(req.input_hash)
+                    pg.Param.text(req.status)
+                    pg.Param.text(req.output_json)
+                    pg.Param.text(out_hash)
+                    pg.Param.text(req.artifact_id)
+                    pg.Param.text(req.error_code)
+                    pg.Param.text(req.error_message)
+                    pg.Param.text(retry_s)
+                    pg.Param.text(tokens_s)
+                    pg.Param.text(cost_s)
+                ],
+                0,
+                .None,
+            )?
+            let new_usage_json = std.json.encode(pemo_core.Usage {
+                turns: new_turns
+                tokens: new_tokens
+                cost_usd: new_cost
+            })
+            let _ = tx.exec(
+                "UPDATE core.jobs SET usage_json = $2::jsonb, updated_at = NOW() WHERE job_id = $1",
+                [pg.Param.text(job_id), pg.Param.text(new_usage_json)],
+                0,
+                .None,
+            )?
+            pemo_core.StepRecord {
+                step_name: req.step_name.clone()
+                step_order: req.step_order
+                input_hash: req.input_hash.clone()
+                status: req.status.clone()
+                output_json: req.output_json.clone()
+                output_hash: out_hash.clone()
+                tokens_used: req.tokens_used
+                cost_usd: req.cost_usd
+            }
+        }?
+    } catch {
+        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } =>
+            fail pemo_core.PemoError { status, code, message, retryable, retry_after_ms }
+        e => fail pg_err(e)
+    }
+}
+
+pub fn save_artifact(mut conn: pg.Conn, job_id: str, step_name: str, media_type: str, payload_bytes: [u8]) -> ArtifactResp needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let sz = payload_bytes.len
+    if sz > MAX_ARTIFACT_BYTES {
+        fail pemo_core.PemoError.make(422, "artifact_too_large", "artifact exceeds 1 MiB limit")
+    }
+    // Verify job exists and is actively running (not cancelled/finished).
+    let jr = try {
+        conn.query("SELECT status FROM core.jobs WHERE job_id = $1", [pg.Param.text(job_id)], 0, .None)?
+    } catch { e => fail pg_err(e) }
+    if jr.rows.is_empty() {
+        fail pemo_core.PemoError.make(404, "job_not_found", "job not found: $job_id")
+    }
+    let jst = cell_str(jr.rows[0], 0)
+    if jst != "running" {
+        fail pemo_core.PemoError.make(409, "invalid_transition", "cannot store artifact when job status is $jst")
+    }
+    let cur = try {
+        conn.query(
+            "SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM core.artifacts WHERE job_id = $1",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    let used = if cur.rows.is_empty() { 0u64 } else { cell_u64(cur.rows[0], 0) }
+    if used + sz > MAX_JOB_ARTIFACTS_BYTES {
+        fail pemo_core.PemoError.make(422, "job_artifacts_limit_exceeded", "job artifact total exceeds 16 MiB")
+    }
+    let sha = std.enc.hex_32(std.crypto.sha256(payload_bytes))
+    let art_id = "art-${pemo_core.sha256_hex("$job_id:$step_name:$sha")[0..16]}"
+    let hex_payload = "\\x${std.enc.hex_str(payload_bytes)}"
+    let sz_s = "$sz"
+    let _ = try {
+        conn.exec(
+            "INSERT INTO core.artifacts (artifact_id, job_id, step_name, media_type, sha256, size_bytes, payload) VALUES ($1, $2, $3, $4, $5, $6::int, $7::bytea) ON CONFLICT (artifact_id) DO NOTHING",
+            [
+                pg.Param.text(art_id)
+                pg.Param.text(job_id)
+                pg.Param.text(step_name)
+                pg.Param.text(media_type)
+                pg.Param.text(sha)
+                pg.Param.text(sz_s)
+                pg.Param.text(hex_payload)
+            ],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    ArtifactResp { artifact_id: art_id, sha256: sha, size_bytes: sz }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EntityLinkResp {
+    pub link_kind: str
+    pub source_key: str
+    pub target_key: str
+    pub metadata_json: str
+}
+
+/// Read-only canonical cross-connector mapping lookup (FR-S-03).
+pub fn lookup_entity_link(mut conn: pg.Conn, link_kind: str, source_key: str) -> EntityLinkResp needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let qr = try {
+        conn.query(
+            "SELECT target_key, metadata_json::text FROM core.entity_links WHERE link_kind = $1 AND source_key = $2",
+            [pg.Param.text(link_kind), pg.Param.text(source_key)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if qr.rows.is_empty() {
+        fail pemo_core.PemoError.make(404, "mapping_not_found", "no entity link for $link_kind:$source_key")
+    }
+    EntityLinkResp {
+        link_kind: link_kind.clone()
+        source_key: source_key.clone()
+        target_key: cell_str(qr.rows[0], 0)
+        metadata_json: cell_str(qr.rows[0], 1)
+    }
+}
+
+pub fn complete_job(mut conn: pg.Conn, job_id: str, runner_id: str, terminal_status: str) -> () needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    if terminal_status != "completed" && terminal_status != "noop" && terminal_status != "awaiting_review" && terminal_status != "stale_base" {
+        fail pemo_core.PemoError.make(400, "invalid_status", "invalid terminal status: $terminal_status")
+    }
+    let n = try {
+        conn.exec(
+            "UPDATE core.jobs SET status = $3, lease_owner = NULL, lease_until = NULL, finished_at = NOW(), updated_at = NOW() WHERE job_id = $1 AND status = 'running' AND lease_owner = $2",
+            [pg.Param.text(job_id), pg.Param.text(runner_id), pg.Param.text(terminal_status)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if n == 0 {
+        fail pemo_core.PemoError.make(409, "invalid_transition", "job is not running under this runner")
+    }
+}
+
+pub fn fail_job(mut conn: pg.Conn, job_id: str, runner_id: str, error_code: str, error_message: str, retryable: bool) -> str needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let qr = try {
+        conn.query(
+            "SELECT attempt, max_attempts, (NOW() < deadline_at)::text FROM core.jobs WHERE job_id = $1 AND status = 'running' AND lease_owner = $2",
+            [pg.Param.text(job_id), pg.Param.text(runner_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if qr.rows.is_empty() {
+        fail pemo_core.PemoError.make(409, "invalid_transition", "job is not running under this runner")
+    }
+    let att = cell_u64(qr.rows[0], 0)
+    let max_att = cell_u64(qr.rows[0], 1)
+    let within_deadline = cell_str(qr.rows[0], 2) == "true"
+    let next_status = if retryable && att < max_att && within_deadline { "queued" } else { "failed" }
+    let retry_s = if retryable { "true" } else { "false" }
+    let _ = try {
+        conn.exec(
+            "UPDATE core.jobs SET status = $2, lease_owner = NULL, lease_until = NULL, error_code = $3, error_message = $4, retryable = $5::bool, finished_at = CASE WHEN $2 = 'failed' THEN NOW() ELSE NULL END, updated_at = NOW() WHERE job_id = $1",
+            [pg.Param.text(job_id), pg.Param.text(next_status), pg.Param.text(error_code), pg.Param.text(error_message), pg.Param.text(retry_s)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    next_status
+}
+
+pub fn cancel_job(mut conn: pg.Conn, job_id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let n = try {
+        conn.exec(
+            "UPDATE core.jobs SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, finished_at = NOW(), updated_at = NOW() WHERE job_id = $1 AND status NOT IN ('completed', 'noop')",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if n == 0 {
+        fail pemo_core.PemoError.make(409, "invalid_transition", "job not found or already completed")
+    }
+}
+
+pub fn expire_stale_leases(mut conn: pg.Conn) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let n = try {
+        conn.exec(
+            "UPDATE core.jobs SET status = CASE WHEN attempt < max_attempts AND NOW() < deadline_at THEN 'queued' ELSE 'failed' END, lease_owner = NULL, lease_until = NULL, error_code = 'lease_expired', retryable = (attempt < max_attempts AND NOW() < deadline_at), updated_at = NOW() WHERE status = 'running' AND lease_until < NOW()",
+            [],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if n > 0 { n.to_u64() } else { 0u64 }
+}
+
+pub fn get_trace(mut conn: pg.Conn, job_id: str) -> pemo_core.TraceResponse needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let ctx = get_job_context(mut conn, job_id)?
+    let ar = try {
+        conn.query(
+            "SELECT idempotency_key, connector, operation, target_key, status, COALESCE(external_id, '') FROM core.actions WHERE job_id = $1 ORDER BY created_at ASC",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    let actions: Vec<pemo_core.ActionRecord> = []
+    for row in ar.rows {
+        actions.push(pemo_core.ActionRecord {
+            idempotency_key: cell_str(row, 0)
+            connector: cell_str(row, 1)
+            operation: cell_str(row, 2)
+            target_key: cell_str(row, 3)
+            status: cell_str(row, 4)
+            external_id: cell_str(row, 5)
+        })
+    }
+    pemo_core.TraceResponse {
+        job_id: ctx.job_id
+        recipe: ctx.recipe
+        target_key: ctx.target.key
+        input_version: ctx.input_version
+        status: ctx.status
+        trace_id: ctx.trace_id
+        usage: ctx.usage
+        steps: ctx.steps
+        actions
+    }
+}

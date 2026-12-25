@@ -1,0 +1,22 @@
+name: trivy
+contract_version: 1
+schedule: "0 1 * * *"
+entities:
+  - name: finding
+    stable_key: finding_id
+    fields:
+      - name: finding_id
+        type: str
+      - name: project_id
+        type: u64
+      - name: severity
+        type: str
+      - name: package
+        type: str
+      - name: file
+        type: str
+operations:
+  - name: list_findings
+    kind: read
+    batch: true
+    idempotent: false

@@ -1,0 +1,85 @@
+namespace pemo_core
+
+fn sample_claims(exp: i64) -> JobClaims {
+    JobClaims {
+        iss: ISSUER
+        sub: "runner-1"
+        job_id: "job-001"
+        recipe: "llm-docs"
+        target: TargetSpec {
+            key: "orders-service"
+            project_id: 101
+            service: "orders-service"
+            language: "python"
+        }
+        exp
+    }
+}
+
+// Bad paths first (RDD / PeMo requirement).
+
+test "bad path: empty idempotency key is rejected" {
+    let res = try { IdempotencyKey.parse("   ")? }
+    assert res.is_err()
+}
+
+test "bad path: jwt wrong secret, tampered payload, expired, wrong issuer" {
+    let tok = sign_job_token(sample_claims(2000), DEV_INTERNAL_SECRET)?
+
+    let bad_secret = try { verify_job_token(tok, "wrong-secret", 1000)? }
+    assert bad_secret.is_err()
+
+    let expired = try { verify_job_token(tok, DEV_INTERNAL_SECRET, 2000)? }
+    assert expired.is_err()
+
+    let tampered = "${tok}x"
+    let bad_sig = try { verify_job_token(tampered, DEV_INTERNAL_SECRET, 1000)? }
+    assert bad_sig.is_err()
+
+    let bad_iss_tok = sign_job_token(
+        JobClaims { iss: "evil", ..sample_claims(2000) },
+        DEV_INTERNAL_SECRET,
+    )?
+    let bad_iss = try { verify_job_token(bad_iss_tok, DEV_INTERNAL_SECRET, 1000)? }
+    assert bad_iss.is_err()
+}
+
+test "bad path: docs scope rejects code edits and path traversal" {
+    let code_edit = try { validate_scoped_path("src/app.py", "docs/llm/")? }
+    assert code_edit.is_err()
+
+    let trav = try { validate_scoped_path("docs/llm/../../src/app.py", "docs/llm/")? }
+    assert trav.is_err()
+
+    let abs = try { validate_scoped_path("/etc/passwd", "docs/llm/")? }
+    assert abs.is_err()
+
+    let bad_md = try {
+        validate_docs_patch(DocsPatch {
+            files: [DocsPatchFile { path: "docs/llm/overview.md", content: "tiny" }]
+            summary: "bad"
+        })?
+    }
+    assert bad_md.is_err()
+}
+
+test "happy path: jwt roundtrip, docs check, globs and sha256" {
+    let tok = sign_job_token(sample_claims(2000), DEV_INTERNAL_SECRET)?
+    let claims = verify_job_token(tok, DEV_INTERNAL_SECRET, 1500)?
+    assert claims.job_id == "job-001"
+    assert claims.target.project_id == 101
+
+    validate_docs_patch(DocsPatch {
+        files: [DocsPatchFile {
+            path: "docs/llm/overview.md"
+            content: "# orders-service\n\nDetailed architecture overview.\n"
+        }]
+        summary: "ok"
+    })?
+
+    assert match_any_glob("src/app.py", "src/**,scripts/**,README.md")
+    assert !match_any_glob("docs/llm/overview.md", "src/**,scripts/**,README.md")
+    assert match_any_glob("docs/llm/overview.md", "docs/llm/**")
+    assert sha256_hex("abc").len() == 64
+    assert short_hex8(sha256_hex("abc")).len() == 8
+}

@@ -1,0 +1,112 @@
+namespace pemo_core
+
+pub const ISSUER: str = "pemo-orchestrator"
+pub const FIXTURE_TOKEN: str = "pemo-fixture-token"
+pub const DEV_INTERNAL_SECRET: str = "pemo-dev-secret"
+
+@derive(std.Json, Eq, Show)
+pub struct JwtHeader {
+    pub alg: str
+    pub typ: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobClaims {
+    pub iss: str
+    pub sub: str
+    pub job_id: str
+    pub recipe: str
+    pub target: TargetSpec
+    pub exp: i64
+}
+
+pub fn sha256_hex(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    let digest = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_32(digest)
+}
+
+pub fn sign_job_token(claims: JobClaims, secret: str) -> str fails { PemoError } {
+    if secret.is_empty() {
+        fail PemoError.make(500, "internal_secret_missing", "internal JWT secret is empty")
+    }
+    let header_json = std.json.encode(JwtHeader { alg: "HS256", typ: "JWT" })
+    let payload_json = std.json.encode(claims)
+    let h_b64 = std.enc.base64_str(std.bytes.of_str(header_json).view_of(), .UrlNoPad)
+    let p_b64 = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .UrlNoPad)
+    let signing_input = "$h_b64.$p_b64"
+    let key_bytes = std.bytes.of_str(secret)
+    let data_bytes = std.bytes.of_str(signing_input)
+    let mac = std.crypto.hmac_sha256(key_bytes.view_of(), data_bytes.view_of())
+    let sig_b64 = std.enc.base64_str(mac, .UrlNoPad)
+    "$signing_input.$sig_b64"
+}
+
+pub fn verify_job_token(token: str, secret: str, now_sec: i64) -> JobClaims fails { PemoError } {
+    if secret.is_empty() {
+        fail PemoError.make(401, "unauthorized", "missing verification secret")
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        fail PemoError.make(401, "unauthorized", "malformed JWT segments")
+    }
+    let h_part = parts[0].clone()
+    let p_part = parts[1].clone()
+    let sig_part = parts[2].clone()
+    let signing_input = "$h_part.$p_part"
+
+    // Verify signature BEFORE parsing payload (RFC 8725).
+    let sig_bytes = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(sig_part).view_of(), .UrlNoPad)?
+    } catch {
+        std.Malformed {} => fail PemoError.make(401, "unauthorized", "malformed JWT signature")
+    }
+    let key_bytes = std.bytes.of_str(secret)
+    let data_bytes = std.bytes.of_str(signing_input)
+    if !std.crypto.hmac_sha256_verify(key_bytes.view_of(), data_bytes.view_of(), sig_bytes.view_of()) {
+        fail PemoError.make(401, "unauthorized", "invalid JWT signature")
+    }
+
+    let hdr_bytes = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(h_part).view_of(), .UrlNoPad)?
+    } catch {
+        std.Malformed {} => fail PemoError.make(401, "unauthorized", "malformed JWT header encoding")
+    }
+    let hdr_str = try {
+        std.text.from_utf8(hdr_bytes)?
+    } catch {
+        std.Malformed {} => fail PemoError.make(401, "unauthorized", "non-UTF8 JWT header")
+    }
+    let hdr = try {
+        std.json.decode<JwtHeader>(hdr_str)?
+    } catch {
+        std.json.Bad { .. } => fail PemoError.make(401, "unauthorized", "invalid JWT header JSON")
+    }
+    if hdr.alg != "HS256" {
+        fail PemoError.make(401, "unauthorized", "unsupported JWT algorithm")
+    }
+
+    let pay_bytes = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(p_part).view_of(), .UrlNoPad)?
+    } catch {
+        std.Malformed {} => fail PemoError.make(401, "unauthorized", "malformed JWT payload encoding")
+    }
+    let pay_str = try {
+        std.text.from_utf8(pay_bytes)?
+    } catch {
+        std.Malformed {} => fail PemoError.make(401, "unauthorized", "non-UTF8 JWT payload")
+    }
+    let claims = try {
+        std.json.decode<JobClaims>(pay_str)?
+    } catch {
+        std.json.Bad { .. } => fail PemoError.make(401, "unauthorized", "invalid JWT claims JSON")
+    }
+
+    if claims.iss != ISSUER {
+        fail PemoError.make(401, "unauthorized", "invalid JWT issuer")
+    }
+    if claims.exp <= now_sec {
+        fail PemoError.make(401, "unauthorized", "JWT expired")
+    }
+    claims
+}

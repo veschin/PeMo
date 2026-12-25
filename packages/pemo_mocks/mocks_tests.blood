@@ -1,0 +1,244 @@
+namespace pemo_mocks
+
+fn hdr(host: str, with_auth: bool = true, extra: str = "") -> str {
+    let h = "Host: $host\r\n"
+    if with_auth {
+        h.push("Authorization: Bearer pemo-fixture-token\r\n")
+    }
+    h.push(extra)
+    h
+}
+
+fn resp_str(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone()
+        .Bytes(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Empty => ""
+        _ => ""
+    }
+}
+
+// Bad paths FIRST (scenarios/e0-mock-suite.feature + tasks/01-mock-suite.md)
+
+test "bad path: missing token returns 401 without changing state" {
+    provide { MockApp } {
+        let _ = http.call(.Post, "/_admin/reset", hdr("mock-gitlab"))
+        let unauth = http.call(.Get, "/api/v4/projects", hdr("mock-gitlab", false))
+        assert unauth.status == 401
+        let auth = http.call(.Get, "/api/v4/projects", hdr("mock-gitlab"))
+        assert auth.status == 200
+        assert resp_str(auth).contains("demo/orders-service")
+    }
+}
+
+test "bad path: unknown host returns 404 and wrong method returns 405" {
+    provide { MockApp } {
+        let r404 = http.call(.Get, "/api/v4/projects", hdr("unknown-host"))
+        assert r404.status == 404
+        let r405 = http.call(.Delete, "/api/v4/version", hdr("mock-gitlab"))
+        assert r405.status == 405
+    }
+}
+
+test "bad path: stale confluence version returns 409 and keeps version 5" {
+    provide { MockApp } {
+        let _ = http.call(.Post, "/_admin/reset", hdr("mock-confluence"))
+        let stale = http.call(
+            .Put,
+            "/rest/api/content/1001",
+            hdr("mock-confluence"),
+            r#"{"version":{"number":4},"body":{"storage":{"value":"<p>stale</p>"}}}"#,
+        )
+        assert stale.status == 409
+        assert resp_str(stale).contains("Version must be incremented")
+
+        let check = http.call(.Get, "/rest/api/content/1001", hdr("mock-confluence"))
+        assert check.status == 200
+        assert resp_str(check).contains("\"number\":5")
+    }
+}
+
+test "bad path: llm mock rejects reasoning_effort=medium with 400 and counts 0 completions" {
+    provide { MockApp } {
+        let _ = http.call(.Post, "/_admin/reset", hdr("mock-llm"))
+        let r = http.call(
+            .Post,
+            "/v1/chat/completions",
+            hdr("mock-llm"),
+            r#"{"model":"pemo-chat","messages":[{"role":"user","content":"def total(prices"}],"chat_template_kwargs":{"reasoning_effort":"medium"}}"#,
+        )
+        assert r.status == 400
+        let b = resp_str(r)
+        assert b.contains("invalid_reasoning_effort")
+        assert b.contains("low, high, xhigh, off")
+
+        let m = http.call(.Get, "/_admin/metrics", hdr("mock-llm"))
+        let metrics = std.json.decode<MockMetrics>(resp_str(m))?
+        assert metrics.llm_completions == 0
+    }
+}
+
+test "bad path: llm mock rejects marker-only request with 422 fixture_unmatched" {
+    provide { MockApp } {
+        let _ = http.call(.Post, "/_admin/reset", hdr("mock-llm"))
+        let r = http.call(
+            .Post,
+            "/v1/chat/completions",
+            hdr("mock-llm"),
+            r#"{"model":"pemo-chat","messages":[{"role":"user","content":"PEMO_FIXTURE_MARKER_ONLY"}]}"#,
+        )
+        assert r.status == 422
+        assert resp_str(r).contains("fixture_unmatched")
+
+        let m = http.call(.Get, "/_admin/metrics", hdr("mock-llm"))
+        let metrics = std.json.decode<MockMetrics>(resp_str(m))?
+        assert metrics.llm_completions == 0
+    }
+}
+
+test "bad path: gitlab idempotency key reuses MR on same input and returns 409 on conflict" {
+    provide { MockApp } {
+        let _ = http.call(.Post, "/_admin/reset", hdr("mock-gitlab"))
+        let k = "X-Idempotency-Key: k-mr-1\r\n"
+        let body1 = r#"{"source_branch":"pemo/docs-1","target_branch":"main","title":"docs 1","description":"d"}"#
+        let body2 = r#"{"source_branch":"pemo/docs-2","target_branch":"main","title":"different","description":"d"}"#
+
+        let r1 = http.call(.Post, "/api/v4/projects/101/merge_requests", hdr("mock-gitlab", true, k), body1)
+        assert r1.status == 201
+        let mr1 = std.json.decode<GitLabMr>(resp_str(r1))?
+
+        let r2 = http.call(.Post, "/api/v4/projects/101/merge_requests", hdr("mock-gitlab", true, k), body1)
+        assert r2.status == 201
+        let mr2 = std.json.decode<GitLabMr>(resp_str(r2))?
+        assert mr1.id == mr2.id
+        assert mr1.iid == mr2.iid
+
+        let r3 = http.call(.Post, "/api/v4/projects/101/merge_requests", hdr("mock-gitlab", true, k), body2)
+        assert r3.status == 409
+
+        let list = http.call(.Get, "/api/v4/projects/101/merge_requests?state=opened", hdr("mock-gitlab"))
+        let mrs = std.json.decode<Vec<GitLabMr>>(resp_str(list))?
+        assert mrs.len() == 1
+    }
+}
+
+test "bad path: fault injection fails next gitlab request with 503 then recovers" {
+    provide { MockApp } {
+        let _ = http.call(.Post, "/_admin/reset", hdr("mock-gitlab"))
+        let f = http.call(.Post, "/_admin/fault", hdr("mock-gitlab"), r#"{"service":"gitlab"}"#)
+        assert f.status == 200
+        let fail_r = http.call(.Get, "/api/v4/version", hdr("mock-gitlab"))
+        assert fail_r.status == 503
+        let ok_r = http.call(.Get, "/api/v4/version", hdr("mock-gitlab"))
+        assert ok_r.status == 200
+    }
+}
+
+test "happy path: git-native source_version excludes docs/llm, detects source add/delete, reset restores fixtures" {
+    provide { MockApp } {
+        let _ = http.call(.Post, "/_admin/reset", hdr("mock-gitlab"))
+        let q = "?ref=main&paths=src/**,scripts/**,README.md&exclude=docs/llm/**"
+        let sv1 = std.json.decode<pemo_core.SourceVersionResponse>(
+            resp_str(http.call(.Get, "/api/v4/projects/101/repository/source_version$q", hdr("mock-gitlab")))
+        )?
+
+        // Docs-only change MUST NOT change source_version (FR-RW-01).
+        let _ = http.call(
+            .Post,
+            "/_admin/gitlab/projects/101/files",
+            hdr("mock-gitlab"),
+            r##"{"action":"update","file_path":"docs/llm/overview.md","content":"# orders-service\n\nUpdated docs only.\n"}"##,
+        )
+        let sv_after_docs = std.json.decode<pemo_core.SourceVersionResponse>(
+            resp_str(http.call(.Get, "/api/v4/projects/101/repository/source_version$q", hdr("mock-gitlab")))
+        )?
+        assert sv_after_docs.source_version == sv1.source_version
+
+        // Adding a new source file MUST change source_version (FR-RW-02).
+        let _ = http.call(
+            .Post,
+            "/_admin/gitlab/projects/101/files",
+            hdr("mock-gitlab"),
+            r#"{"action":"create","file_path":"src/new_mod.py","content":"def helper(): return 1\n"}"#,
+        )
+        let sv_after_add = std.json.decode<pemo_core.SourceVersionResponse>(
+            resp_str(http.call(.Get, "/api/v4/projects/101/repository/source_version$q", hdr("mock-gitlab")))
+        )?
+        assert sv_after_add.source_version != sv1.source_version
+
+        // Deleting a source file MUST also change source_version (FR-RW-02).
+        let _ = http.call(
+            .Post,
+            "/_admin/gitlab/projects/101/files",
+            hdr("mock-gitlab"),
+            r#"{"action":"delete","file_path":"src/new_mod.py"}"#,
+        )
+        let sv_after_del = std.json.decode<pemo_core.SourceVersionResponse>(
+            resp_str(http.call(.Get, "/api/v4/projects/101/repository/source_version$q", hdr("mock-gitlab")))
+        )?
+        assert sv_after_del.source_version == sv1.source_version
+
+        // Reset restores initial fixtures idempotently.
+        let r1 = http.call(.Post, "/_admin/reset", hdr("mock-gitlab"))
+        let r2 = http.call(.Post, "/_admin/reset", hdr("mock-gitlab"))
+        assert r1.status == 200
+        assert r2.status == 200
+        let sv_reset = std.json.decode<pemo_core.SourceVersionResponse>(
+            resp_str(http.call(.Get, "/api/v4/projects/101/repository/source_version$q", hdr("mock-gitlab")))
+        )?
+        assert sv_reset.source_version == sv1.source_version
+    }
+}
+
+test "happy path: all 7 mock hosts (PRIVATE-TOKEN, jira, confluence search, llm models/embed/stream, trivy, svace, rag)" {
+    provide { MockApp } {
+        let _ = http.call(.Post, "/_admin/reset", hdr("mock-gitlab"))
+
+        // GitLab PRIVATE-TOKEN header + Kubernetes FQDN Host header accepted.
+        let pt = http.call(.Get, "/api/v4/version", "Host: mock-gitlab.pemo-mocks.svc.cluster.local:8080\r\nPRIVATE-TOKEN: pemo-fixture-token\r\n")
+        assert pt.status == 200
+
+        // Jira search + invalid JQL 400 + transition.
+        let j_bad = http.call(.Post, "/rest/api/2/search", hdr("mock-jira"), r#"{"jql":"invalid"}"#)
+        assert j_bad.status == 400
+        let j_ok = http.call(.Post, "/rest/api/2/search", hdr("mock-jira"), r#"{"jql":"project = PAY"}"#)
+        assert j_ok.status == 200
+        assert resp_str(j_ok).contains("PAY-107")
+
+        // Confluence search returns {"results":[...]}.
+        let cs = http.call(.Get, "/rest/api/content/search?cql=space=DOCS", hdr("mock-confluence"))
+        assert cs.status == 200
+        assert resp_str(cs).contains("\"results\":")
+
+        // LLM models, multi-item embeddings, and SSE streaming with usage.
+        let lm = http.call(.Get, "/v1/models", hdr("mock-llm"))
+        assert lm.status == 200
+        assert resp_str(lm).contains("pemo-chat")
+        let emb = http.call(.Post, "/v1/embeddings", hdr("mock-llm"), r#"{"model":"pemo-embed","input":["a","b"]}"#)
+        assert emb.status == 200
+        assert resp_str(emb).contains("\"index\":1")
+        let sse = http.call(
+            .Post,
+            "/v1/chat/completions",
+            hdr("mock-llm"),
+            r#"{"model":"pemo-chat","stream":true,"messages":[{"role":"user","content":"Update docs/llm/ for def total(prices"}]}"#,
+        )
+        assert sse.status == 200
+        let sse_body = resp_str(sse)
+        assert sse_body.contains("data: ") && sse_body.contains("\"usage\"") && sse_body.contains("[DONE]")
+
+        // Trivy & SVACE findings + 404 unknown project.
+        assert http.call(.Get, "/api/v1/findings?project=101", hdr("mock-trivy")).status == 200
+        assert http.call(.Get, "/api/v1/findings?project=999", hdr("mock-trivy")).status == 404
+        assert http.call(.Get, "/svace/findings?project=102", hdr("mock-svace")).status == 200
+
+        // RAG PUT idempotency + 409 conflict + DELETE.
+        let rk = "X-Idempotency-Key: rag-k1\r\n"
+        let rbody1 = r#"{"version":1,"chunks":[{"id":"c1","text":"hi","embedding":[0.1,0.2,0.3]}]}"#
+        let rbody2 = r#"{"version":2,"chunks":[{"id":"c2","text":"diff","embedding":[0.1,0.2,0.3]}]}"#
+        assert http.call(.Put, "/api/v1/documents/1001", hdr("mock-rag", true, rk), rbody1).status == 200
+        assert http.call(.Put, "/api/v1/documents/1001", hdr("mock-rag", true, rk), rbody1).status == 200
+        assert http.call(.Put, "/api/v1/documents/1001", hdr("mock-rag", true, rk), rbody2).status == 409
+        assert http.call(.Delete, "/api/v1/documents/1001", hdr("mock-rag")).status == 204
+    }
+}

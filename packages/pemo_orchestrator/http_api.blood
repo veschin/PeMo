@@ -1,0 +1,163 @@
+namespace pemo_orchestrator
+
+@derive(Eq, Show)
+pub struct OrchConfig {
+    pub db_url: str
+    pub internal_secret: str
+}
+
+fn err_resp(e: pemo_core.PemoError) -> http.Response {
+    http.Response.text(e.status, e.envelope_json()).with_content_type("application/json")
+}
+
+fn ok_json<T: std.Json>(status: u16, v: T) -> http.Response {
+    http.Response.json(status, v)
+}
+
+fn now_unix_sec() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000).to_i64()
+}
+
+fn require_jwt(req: http.Request, secret: str, now_sec: i64) -> pemo_core.JobClaims fails { pemo_core.PemoError } {
+    let .Some(tok) = req.bearer() else {
+        fail pemo_core.PemoError.make(401, "unauthorized", "missing bearer JWT")
+    }
+    pemo_core.verify_job_token(tok, secret, now_sec)?
+}
+
+pub fn handle_orch_request(cfg: OrchConfig, req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let path = std.text.from_utf8_lossy(req.path())
+    let method = req.method()
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+
+    if path == "/healthz" {
+        return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
+    }
+
+    let now_sec = now_unix_sec()
+    let claims = try { require_jwt(req, cfg.internal_secret, now_sec)? } catch { e => return err_resp(e) }
+
+    let conn = try { connect_pg(cfg.db_url)? } catch { e => return err_resp(e) }
+    defer pg.Conn.close(move conn)
+
+    // GET /v1/links/{link_kind}/{source_key} (read-only cross-connector link lookup; FR-S-03).
+    if path.starts_with("/v1/links/") && method == .Get {
+        let rest = path[10..path.len()].clone()
+        let segs = rest.split("/")
+        if segs.len() != 2 {
+            return err_resp(pemo_core.PemoError.make(404, "not_found", "unknown link endpoint"))
+        }
+        let link = try { lookup_entity_link(mut conn, segs[0], segs[1])? } catch { e => return err_resp(e) }
+        return ok_json(200, link)
+    }
+
+    // POST /v1/jobs (control token required; runner tokens rejected with 403).
+    if path == "/v1/jobs" && method == .Post {
+        if claims.sub != "orchestrator-control" {
+            return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required to create jobs"))
+        }
+        let parsed = try { std.json.decode<CreateJobReq>(body)? } catch {
+            std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed create job JSON"))
+        }
+        let res = try { create_or_dedupe_job(mut conn, parsed, cfg.internal_secret, now_sec)? } catch { e => return err_resp(e) }
+        let code: u16 = if res.deduped { 200u16 } else { 201u16 }
+        return ok_json(code, res)
+    }
+
+    // /v1/jobs/{job_id}/...
+    if path.starts_with("/v1/jobs/") {
+        let rest = path[9..path.len()].clone()
+        let segs = rest.split("/")
+        if segs.len() != 2 {
+            return err_resp(pemo_core.PemoError.make(404, "not_found", "unknown orchestrator endpoint"))
+        }
+        let job_id = segs[0].clone()
+        let action = segs[1].clone()
+
+        // Enforce job-scoped JWT for runner endpoints (unless control token sub == "orchestrator-control").
+        if claims.sub != "orchestrator-control" && claims.job_id != job_id {
+            return err_resp(pemo_core.PemoError.make(403, "forbidden", "JWT job_id does not match target job"))
+        }
+
+        if action == "context" && method == .Get {
+            let ctx = try { get_job_context(mut conn, job_id)? } catch { e => return err_resp(e) }
+            return ok_json(200, ctx)
+        }
+        if action == "claim" && method == .Post {
+            let parsed = try { std.json.decode<ClaimReq>(body)? } catch {
+                std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed claim JSON"))
+            }
+            let _ = try { expire_stale_leases(mut conn)? } catch { e => return err_resp(e) }
+            let r = try { claim_job(mut conn, job_id, parsed.runner_id)? } catch { e => return err_resp(e) }
+            return ok_json(200, r)
+        }
+        if action == "heartbeat" && method == .Post {
+            let parsed = try { std.json.decode<HeartbeatReq>(body)? } catch {
+                std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed heartbeat JSON"))
+            }
+            let r = try { heartbeat_job(mut conn, job_id, parsed.runner_id)? } catch { e => return err_resp(e) }
+            return ok_json(200, r)
+        }
+        if action == "steps" && method == .Post {
+            let parsed = try { std.json.decode<SaveStepReq>(body)? } catch {
+                std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed step JSON"))
+            }
+            let r = try { save_step(mut conn, job_id, parsed)? } catch { e => return err_resp(e) }
+            return ok_json(200, r)
+        }
+        if action == "artifacts" && method == .Post {
+            let parsed = try { std.json.decode<ArtifactReq>(body)? } catch {
+                std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed artifact JSON"))
+            }
+            let decoded = try {
+                std.enc.base64_decode_vec(std.bytes.of_str(parsed.content_base64).view_of(), .Standard)?
+            } catch {
+                std.Malformed {} => return err_resp(pemo_core.PemoError.make(400, "bad_request", "invalid base64 artifact"))
+            }
+            let r = try { save_artifact(mut conn, job_id, parsed.step_name, parsed.media_type, decoded.view_of())? } catch { e => return err_resp(e) }
+            return ok_json(201, r)
+        }
+        if action == "complete" && method == .Post {
+            let parsed = try { std.json.decode<CompleteReq>(body)? } catch {
+                std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed complete JSON"))
+            }
+            try { complete_job(mut conn, job_id, parsed.runner_id, parsed.status)? } catch { e => return err_resp(e) }
+            return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
+        }
+        if action == "fail" && method == .Post {
+            let parsed = try { std.json.decode<FailReq>(body)? } catch {
+                std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed fail JSON"))
+            }
+            let next_st = try {
+                fail_job(mut conn, job_id, parsed.runner_id, parsed.error_code, parsed.error_message, parsed.retryable)?
+            } catch { e => return err_resp(e) }
+            return http.Response.text(200, "{\"ok\":true,\"status\":\"$next_st\"}").with_content_type("application/json")
+        }
+        if action == "cancel" && method == .Post {
+            if claims.sub != "orchestrator-control" {
+                return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required to cancel jobs"))
+            }
+            try { cancel_job(mut conn, job_id)? } catch { e => return err_resp(e) }
+            return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
+        }
+        if action == "trace" && method == .Get {
+            if claims.sub != "orchestrator-control" {
+                return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required to read traces"))
+            }
+            let tr = try { get_trace(mut conn, job_id)? } catch { e => return err_resp(e) }
+            return ok_json(200, tr)
+        }
+    }
+
+    err_resp(pemo_core.PemoError.make(404, "not_found", "unknown orchestrator endpoint"))
+}
+
+pub layer OrchApp(cfg: OrchConfig): http.App needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = b
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_orch_request(cfg, req)
+    }
+}

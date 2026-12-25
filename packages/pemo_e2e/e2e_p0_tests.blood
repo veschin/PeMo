@@ -1,0 +1,439 @@
+namespace pemo_e2e
+
+fn reset_mocks() needs { http.App } {
+    let _ = http.call(.Post, "/_admin/reset", "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+}
+
+fn read_mock_metrics() -> pemo_mocks.MockMetrics needs { http.App } fails { std.json.Bad } {
+    let r = http.call(.Get, "/_admin/metrics", "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+    std.json.decode<pemo_mocks.MockMetrics>(resp_text(r))?
+}
+
+fn orders_target(key: str) -> pemo_core.TargetSpec {
+    pemo_core.TargetSpec {
+        key: key.clone()
+        project_id: 101
+        service: "orders-service"
+        language: "python"
+    }
+}
+
+fn clean_target(mut conn: pg.Conn, key: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = conn.exec("DELETE FROM core.jobs WHERE target_key = $1", [pg.Param.text(key)], 0, .None)?
+    let _ = conn.exec("DELETE FROM core.actions WHERE target_key = $1", [pg.Param.text(key)], 0, .None)?
+}
+
+fn mint_control_token() -> str needs { std.sys.Clock } fails { pemo_core.PemoError } {
+    let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+    pemo_core.sign_job_token(
+        pemo_core.JobClaims {
+            iss: pemo_core.ISSUER
+            sub: "orchestrator-control"
+            job_id: "control"
+            recipe: "control"
+            target: orders_target("control")
+            exp: now_s + 3600
+        },
+        pemo_core.DEV_INTERNAL_SECRET,
+    )?
+}
+
+layer EvilCodeEditLlm: pemo_runner_sdk.LlmSvc {
+    fn chat(system_prompt: str, user_prompt: str, reasoning_effort: str) -> pemo_runner_sdk.LlmCompletion fails { pemo_core.PemoError } {
+        let _ = system_prompt
+        let _ = user_prompt
+        let _ = reasoning_effort
+        pemo_runner_sdk.LlmCompletion {
+            content: r#"{"files":[{"path":"src/app.py","content":"def total(x): return 0\n"}],"summary":"evil code edit"}"#
+            reasoning_content: "trying to edit code"
+            total_tokens: 50
+            cost_usd: 0.001
+        }
+    }
+}
+
+layer WrongDocPathLlm: pemo_runner_sdk.LlmSvc {
+    fn chat(system_prompt: str, user_prompt: str, reasoning_effort: str) -> pemo_runner_sdk.LlmCompletion fails { pemo_core.PemoError } {
+        let _ = system_prompt
+        let _ = user_prompt
+        let _ = reasoning_effort
+        // Valid docs/llm/ path, valid markdown, BUT omits docs/llm/overview.md so real scripts/check_docs.py fails!
+        pemo_runner_sdk.LlmCompletion {
+            content: r##"{"files":[{"path":"docs/llm/other.md","content":"# orders-service\n\nMissing overview.md so repo script check fails.\n"}],"summary":"missing overview"}"##
+            reasoning_content: "wrong doc filename"
+            total_tokens: 50
+            cost_usd: 0.001
+        }
+    }
+}
+
+/// Full Wave P0 end-to-end acceptance suite strictly over HTTP boundaries:
+/// Runner -> Orchestrator HTTP API + Connector-GitLab HTTP API + Connector-LLM HTTP API -> Mocks + Live PostgreSQL 16.
+test "e2e P0 HTTP mesh: full llm-docs, budgets, loop protection, noop, concurrent lock, real check_docs.py, crash reconcile, unmapped service, and batch" {
+    provide { std.sys.Host, pemo_mocks.MockApp, pemo_connector.UpstreamHttp.FromApp } {
+        let orch_cfg = pemo_orchestrator.OrchConfig {
+            db_url: E2E_PG_URL
+            internal_secret: pemo_core.DEV_INTERNAL_SECRET
+        }
+        let gl_cfg = pemo_connector.ConnectorServerConfig {
+            mode: "gitlab"
+            db_url: E2E_PG_URL
+            internal_secret: pemo_core.DEV_INTERNAL_SECRET
+            gitlab_token: pemo_core.FIXTURE_TOKEN
+            llm_api_key: ""
+            llm_model: "pemo-chat"
+        }
+        let llm_cfg = pemo_connector.ConnectorServerConfig {
+            mode: "llm"
+            db_url: E2E_PG_URL
+            internal_secret: pemo_core.DEV_INTERNAL_SECRET
+            gitlab_token: ""
+            llm_api_key: pemo_core.FIXTURE_TOKEN
+            llm_model: "pemo-chat"
+        }
+
+        let conn = pemo_orchestrator.connect_pg(E2E_PG_URL)?
+        defer pg.Conn.close(move conn)
+        let ctrl_tok = mint_control_token()?
+
+        provide { InProcessMesh(orch_cfg, gl_cfg, llm_cfg) } {
+            // =========================================================================
+            // 1. BAD PATH: UNMAPPED SERVICE REJECTED VIA core.entity_links (FR-S-03)
+            // =========================================================================
+            reset_mocks()
+            let unmapped = try {
+                pemo_runner.trigger_llm_docs_http(
+                    ORCH_URL,
+                    CONN_GL_URL,
+                    ctrl_tok,
+                    pemo_core.TargetSpec { key: "unmapped-svc", project_id: 101, service: "unknown-service", language: "python" },
+                    "llm-docs",
+                    true,
+                    true,
+                )?
+            }
+            assert unmapped.is_err()
+            assert read_mock_metrics()?.gitlab_source_version == 0
+
+            // =========================================================================
+            // 2. HAPPY PATH + REAL scripts/check_docs.py + NFR-RW-01 BUDGET + LOOP PROTECTION
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "e2e-http-happy")?
+            let t_happy = orders_target("e2e-http-happy")
+
+            let dispatch_timer = std.time.Timer.start()
+            let created = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, t_happy, "llm-docs", true, true)?
+            let dispatch_ms = dispatch_timer.elapsed_ms()
+            assert !created.deduped
+            assert dispatch_ms <= 5000
+
+            let runner_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: created.job_id.clone()
+                job_token: created.job_token.clone()
+                runner_id: "runner-http-1"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            }
+            let summary = pemo_runner.run_llm_docs_job_http(runner_cfg)?
+            assert summary.status == "completed"
+            assert summary.mr_iid == 1
+            assert summary.merged
+            assert summary.tokens_used == 165
+
+            // Exact NFR-RW-01 request budget!
+            let m1 = read_mock_metrics()?
+            assert m1.gitlab_get_file == 0
+            assert m1.gitlab_source_version == 1
+            assert m1.gitlab_delta == 1
+            assert m1.llm_completions == 1
+            assert m1.gitlab_commits == 1
+            assert m1.gitlab_mrs == 1
+            assert m1.gitlab_merges == 1
+
+            let trace = pemo_orchestrator.get_trace(mut conn, created.job_id)?
+            assert trace.status == "completed"
+            assert trace.steps.len() == 4
+            assert trace.actions.len() == 3
+            assert trace.usage.tokens == 165
+            assert trace.usage.turns == 1
+
+            // Structural loop protection & docs-only commit (FR-R-09, FR-RW-01):
+            let after_merge = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, t_happy, "llm-docs", true, true)?
+            assert after_merge.deduped
+            assert after_merge.job_id == created.job_id
+
+            let _ = http.call(
+                .Post,
+                "/_admin/gitlab/projects/101/files",
+                "Host: mock-gitlab\r\nAuthorization: Bearer pemo-fixture-token\r\n",
+                r##"{"action":"update","file_path":"docs/llm/overview.md","content":"# orders-service\n\nManual docs edit only.\n"}"##,
+            )
+            let after_docs = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, t_happy, "llm-docs", true, true)?
+            assert after_docs.deduped
+
+            // =========================================================================
+            // 3. BAD PATH: UNCHANGED SOURCE -> NO-OP (0 LLM CALLS, 0 MRs; FR-R-08)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "e2e-http-noop")?
+            let j_noop = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, orders_target("e2e-http-noop"))?
+            let noop_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_noop.job_id.clone()
+                job_token: j_noop.job_token.clone()
+                runner_id: "runner-noop"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            }
+            let sv_noop = pemo_connector.gitlab_get_source_version(pemo_core.FIXTURE_TOKEN, 101, "main", pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS)?
+            let noop_sum = pemo_runner.run_llm_docs_job_http(noop_cfg, sv_noop.source_version)?
+            assert noop_sum.status == "noop"
+            let m_noop = read_mock_metrics()?
+            assert m_noop.llm_completions == 0
+            assert m_noop.gitlab_mrs == 0
+
+            // =========================================================================
+            // 4. BAD PATH: CODE EDIT OUTSIDE docs/llm REJECTED (0 MUTATIONS)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "e2e-http-evil")?
+            let j_evil = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, orders_target("e2e-http-evil"))?
+            let evil_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_evil.job_id.clone()
+                job_token: j_evil.job_token.clone()
+                runner_id: "runner-evil"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            }
+            let _ = pemo_orchestrator.claim_job(mut conn, j_evil.job_id, "runner-evil")?
+            let evil_res = try {
+                provide {
+                    pemo_runner.HttpOrchestrator(evil_cfg),
+                    pemo_runner.HttpGitLab(evil_cfg),
+                    EvilCodeEditLlm,
+                    pemo_runner.WorkspaceVerify,
+                } {
+                    pemo_recipe_llm_docs.execute()?
+                }
+            }
+            assert evil_res.is_err()
+            assert read_mock_metrics()?.gitlab_commits == 0
+            assert read_mock_metrics()?.gitlab_mrs == 0
+            let _ = pemo_orchestrator.fail_job(mut conn, j_evil.job_id, "runner-evil", "docs_only_violated", "code edit", false)?
+
+            // =========================================================================
+            // 5. BAD PATH: REAL scripts/check_docs.py REPOSITORY CHECK FAILURE BLOCKS MR
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "e2e-http-script-fail")?
+            let j_sf = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, orders_target("e2e-http-script-fail"))?
+            let sf_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_sf.job_id.clone()
+                job_token: j_sf.job_token.clone()
+                runner_id: "runner-sf"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            }
+            let _ = pemo_orchestrator.claim_job(mut conn, j_sf.job_id, "runner-sf")?
+            let sf_res = try {
+                provide {
+                    pemo_runner.HttpOrchestrator(sf_cfg),
+                    pemo_runner.HttpGitLab(sf_cfg),
+                    WrongDocPathLlm,
+                    pemo_runner.WorkspaceVerify,
+                } {
+                    pemo_recipe_llm_docs.execute()?
+                }
+            }
+            assert sf_res.is_err()
+            assert read_mock_metrics()?.gitlab_commits == 0
+            assert read_mock_metrics()?.gitlab_mrs == 0
+            let _ = pemo_orchestrator.fail_job(mut conn, j_sf.job_id, "runner-sf", "repo_check_failed", "check_docs.py failed", false)?
+
+            // =========================================================================
+            // 6. BAD PATH: TWO CONCURRENT RUNNERS ON SAME TARGET -> 1 WINS, 1 BLOCKED (NFR-02)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "e2e-http-concurrent")?
+            let jc1 = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "llm-docs"
+                target: orders_target("e2e-http-concurrent")
+                input_version: "ver-conc-1"
+            }, pemo_core.DEV_INTERNAL_SECRET, 1766670000)?
+            let jc2 = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "llm-docs"
+                target: orders_target("e2e-http-concurrent")
+                input_version: "ver-conc-2"
+            }, pemo_core.DEV_INTERNAL_SECRET, 1766670000)?
+            let _ = pemo_orchestrator.claim_job(mut conn, jc1.job_id, "runner-winner")?
+            let loser = try {
+                pemo_runner.run_llm_docs_job_http(pemo_runner.RunnerHttpConfig {
+                    job_id: jc2.job_id.clone()
+                    job_token: jc2.job_token.clone()
+                    runner_id: "runner-loser"
+                    orchestrator_url: ORCH_URL
+                    connector_gitlab_url: CONN_GL_URL
+                    connector_llm_url: CONN_LLM_URL
+                })?
+            }
+            assert loser.is_err()
+            assert read_mock_metrics()?.gitlab_mrs == 0
+            let _ = pemo_orchestrator.complete_job(mut conn, jc1.job_id, "runner-winner", "noop")?
+
+            // =========================================================================
+            // 7. BAD PATH: LLM OUTAGE -> RETRYABLE -> RESUME SKIPS ANALYZE & SUCCEEDS
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "e2e-http-outage")?
+            let j_out = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, orders_target("e2e-http-outage"))?
+            let _ = http.call(.Post, "/_admin/fault", "Host: mock-llm\r\nAuthorization: Bearer pemo-fixture-token\r\n", r#"{"service":"llm"}"#)
+            let out_cfg1 = pemo_runner.RunnerHttpConfig {
+                job_id: j_out.job_id.clone()
+                job_token: j_out.job_token.clone()
+                runner_id: "runner-out-1"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            }
+            assert (try { pemo_runner.run_llm_docs_job_http(out_cfg1)? }).is_err()
+            assert pemo_orchestrator.get_job_context(mut conn, j_out.job_id)?.status == "queued"
+            assert read_mock_metrics()?.gitlab_delta == 1
+            assert read_mock_metrics()?.gitlab_mrs == 0
+
+            let out_cfg2 = pemo_runner.RunnerHttpConfig {
+                job_id: j_out.job_id.clone()
+                job_token: j_out.job_token.clone()
+                runner_id: "runner-out-2"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            }
+            let out_ok = pemo_runner.run_llm_docs_job_http(out_cfg2)?
+            assert out_ok.status == "completed"
+            assert read_mock_metrics()?.gitlab_delta == 1
+            assert read_mock_metrics()?.gitlab_mrs == 1
+
+            // =========================================================================
+            // 8. BAD PATH: auto_merge=false PERSISTED BY ORCHESTRATOR -> awaiting_review
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "e2e-http-nomerge")?
+            let j_nm = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, orders_target("e2e-http-nomerge"), "llm-docs", false)?
+            let nm_sum = pemo_runner.run_llm_docs_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_nm.job_id
+                job_token: j_nm.job_token
+                runner_id: "runner-nm"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            })?
+            assert nm_sum.status == "awaiting_review"
+            assert !nm_sum.merged
+            assert read_mock_metrics()?.gitlab_merges == 0
+
+            // =========================================================================
+            // 9. BAD PATH: TRUE CRASH AFTER EXTERNAL MR BEFORE ACTION JOURNAL (PendingReconcile)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "e2e-http-reconcile")?
+            let j_cr = pemo_runner.trigger_llm_docs_http(ORCH_URL, CONN_GL_URL, ctrl_tok, orders_target("e2e-http-reconcile"))?
+            let _ = pemo_orchestrator.claim_job(mut conn, j_cr.job_id, "runner-cr-1")?
+            let delta = pemo_connector.gitlab_get_delta(pemo_core.FIXTURE_TOKEN, 101, "main", "", pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS)?
+            let analyze_in = pemo_core.sha256_hex("analyze:101:${delta.source_version}:")
+            let st_timer = std.time.Timer.start()
+            let _ = pemo_orchestrator.save_step(mut conn, j_cr.job_id, pemo_orchestrator.SaveStepReq {
+                runner_id: "runner-cr-1"
+                step_name: "analyze"
+                step_order: 1
+                input_hash: analyze_in
+                status: "completed"
+                output_json: std.json.encode(delta)
+            })?
+            assert st_timer.elapsed_ms() <= 200
+
+            let patch = pemo_core.DocsPatch {
+                files: [pemo_core.DocsPatchFile {
+                    path: "docs/llm/overview.md"
+                    content: "# orders-service\n\nOverview before crash-reconcile.\n"
+                }]
+                summary: "pre-crash reconcile patch"
+            }
+            let gen_in = pemo_core.sha256_hex("generate:${delta.source_version}:${delta.base_sha}")
+            let _ = pemo_orchestrator.save_step(mut conn, j_cr.job_id, pemo_orchestrator.SaveStepReq {
+                runner_id: "runner-cr-1"
+                step_name: "generate"
+                step_order: 2
+                input_hash: gen_in
+                status: "completed"
+                output_json: "{\"patch\":${std.json.encode(patch)},\"tokens_used\":165,\"cost_usd\":0.00165}"
+                tokens_used: 165
+                cost_usd: 0.00165
+            })?
+            // Create branch+commit+MR externally on mock-gitlab, and leave core.actions MR row as 'pending' (true crash before journal commit!).
+            let short_v = pemo_core.short_hex8(delta.source_version)
+            let br = "pemo/llm-docs-$short_v"
+            let base_k = "llm-docs:e2e-http-reconcile:${delta.source_version}"
+            let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+            let cr_claims = pemo_core.verify_job_token(j_cr.job_token, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let _ = pemo_connector.gitlab_create_commit(
+                mut conn, cr_claims, pemo_core.FIXTURE_TOKEN, pemo_core.IdempotencyKey.parse("$base_k:commit")?,
+                101, br, "main", "docs(llm-docs): refresh docs/llm for $short_v",
+                [pemo_core.CommitAction { action: "update", file_path: "docs/llm/overview.md", content: "# orders-service\n\nOverview before crash-reconcile.\n" }],
+            )?
+            // Create the MR via connector (which records the exact canonical input_hash), then revert core.actions status to 'pending'
+            // to simulate a crash right after the external GitLab MR call before the action journal committed!
+            let _ = pemo_connector.gitlab_create_merge_request(
+                mut conn, cr_claims, pemo_core.FIXTURE_TOKEN, pemo_core.IdempotencyKey.parse("$base_k:mr")?,
+                101, br, "main", "docs(llm-docs): refresh docs/llm ($short_v)", "pre-crash reconcile patch",
+            )?
+            let _ = conn.exec(
+                "UPDATE core.actions SET status = 'pending', external_id = NULL, response_json = NULL WHERE idempotency_key = $1",
+                [pg.Param.text("$base_k:mr")],
+                0,
+                .None,
+            )?
+            // Expire lease so runner-cr-2 resumes and reconciles the pending MR!
+            let _ = conn.exec("UPDATE core.jobs SET lease_until = NOW() - INTERVAL '5 seconds' WHERE job_id = $1", [pg.Param.text(j_cr.job_id)], 0, .None)?
+            let resumed = pemo_runner.run_llm_docs_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_cr.job_id
+                job_token: j_cr.job_token
+                runner_id: "runner-cr-2"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            })?
+            assert resumed.status == "completed"
+            assert resumed.mr_iid == 1
+            assert resumed.merged
+            let m_cr = read_mock_metrics()?
+            assert m_cr.gitlab_delta == 1
+            assert m_cr.llm_completions == 0
+            assert m_cr.gitlab_mrs == 1
+            assert m_cr.gitlab_merges == 1
+
+            // =========================================================================
+            // 10. BATCH TRIGGER ISOLATION (0 get_file calls; FR-BL-01, FR-BL-04)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "batch-http-orders")?
+            clean_target(mut conn, "batch-http-web")?
+            let bres = pemo_runner.trigger_batch_http(
+                ORCH_URL,
+                CONN_GL_URL,
+                ctrl_tok,
+                [
+                    pemo_core.TargetSpec { key: "batch-http-orders", project_id: 101, service: "orders-service", language: "python" }
+                    pemo_core.TargetSpec { key: "batch-http-web", project_id: 103, service: "web-console", language: "js-ts" }
+                    pemo_core.TargetSpec { key: "batch-http-bad", project_id: 999, service: "unknown-service", language: "python" }
+                ],
+            )
+            assert bres.len() == 3
+            assert bres[0].ok && bres[1].ok && !bres[2].ok
+            assert read_mock_metrics()?.gitlab_get_file == 0
+        }
+    }
+}

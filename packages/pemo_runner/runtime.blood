@@ -1,0 +1,554 @@
+namespace pemo_runner
+
+/// Runner HTTP runtime config: holds ONLY job_id, job_token, and internal service URLs.
+/// ZERO database URLs, ZERO external GitLab/LLM tokens, ZERO internal signing secret (FR-R-10, NFR-05).
+@derive(Eq, Show)
+pub struct RunnerHttpConfig {
+    pub job_id: str
+    pub job_token: str
+    pub runner_id: str
+    pub orchestrator_url: str
+    pub connector_gitlab_url: str
+    pub connector_llm_url: str
+}
+
+/// Abstract HTTP transport for runner calls (wired to `http.ClientFetch` in production,
+/// or in-process HTTP service routing in cross-component E2E tests).
+pub service ServiceHttp {
+    fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError }
+}
+
+pub layer ServiceHttp.Live: ServiceHttp needs { http.Client } {
+    fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let req = http.ClientRequest.new(method, "$base_url$path")
+        let req = if !bearer_token.is_empty() {
+            try { req.with_header("Authorization", "Bearer $bearer_token")? } catch {
+                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid Authorization header")
+            }
+        } else { req }
+        let req = if !idem_key.is_empty() {
+            try { req.with_header("X-Idempotency-Key", idem_key)? } catch {
+                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid X-Idempotency-Key header")
+            }
+        } else { req }
+        let req = if !body.is_empty() { req.with_json_body(body) } else { req }
+        let resp = try { http.Client.execute(req)? } catch {
+            e => fail pemo_core.PemoError.make(503, "service_unreachable", "HTTP call to $base_url$path failed: $e", true, 1000)
+        }
+        (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+    }
+}
+
+fn decode_pemo_error(status: u16, body: str) -> pemo_core.PemoError {
+    try {
+        let env = std.json.decode<pemo_core.ErrorEnvelope>(body)?
+        pemo_core.PemoError {
+            status
+            code: env.error.code
+            message: env.error.message
+            retryable: env.error.retryable
+            retry_after_ms: env.error.retry_after_ms
+        }
+    } catch {
+        std.json.Bad { .. } => pemo_core.PemoError.make(status, "http_error", body, status >= 500 || status == 429, 1000)
+    }
+}
+
+// Wire DTOs matching docs/contracts/orchestrator-api.md and docs/contracts/connector-sdk.md.
+@derive(std.Json, Eq, Show)
+struct WireJobContext {
+    job_id: str
+    recipe: str
+    target: pemo_core.TargetSpec
+    input_version: str
+    auto_merge: bool
+    status: str
+    attempt: u64
+    budget: pemo_core.Budget
+    usage: pemo_core.Usage
+    trace_id: str
+    steps: Vec<pemo_core.StepRecord>
+}
+
+@derive(std.Json, Eq, Show)
+struct WireSaveStep {
+    runner_id: str
+    step_name: str
+    step_order: u64
+    input_hash: str
+    status: str
+    output_json: str
+    tokens_used: u64
+    cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+struct WireComplete {
+    runner_id: str
+    status: str
+}
+
+@derive(std.Json, Eq, Show)
+struct WireFail {
+    runner_id: str
+    error_code: str
+    error_message: str
+    retryable: bool
+}
+
+@derive(std.Json, Eq, Show)
+struct WireOpSourceVersion {
+    project_id: u64
+    r#ref: str
+    paths: str
+    exclude: str
+}
+
+@derive(std.Json, Eq, Show)
+struct WireOpDelta {
+    project_id: u64
+    r#ref: str
+    since: str
+    paths: str
+    exclude: str
+    existing: str
+}
+
+@derive(std.Json, Eq, Show)
+struct WireOpCommit {
+    project_id: u64
+    branch: str
+    start_branch: str
+    commit_message: str
+    actions: Vec<pemo_core.CommitAction>
+}
+
+@derive(std.Json, Eq, Show)
+struct WireCommitResp {
+    id: str
+    branch: str
+    actions: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct WireOpMr {
+    project_id: u64
+    source_branch: str
+    target_branch: str
+    title: str
+    description: str
+}
+
+@derive(std.Json, Eq, Show)
+struct WireMrResp {
+    id: u64
+    iid: u64
+    web_url: str
+    state: str
+}
+
+@derive(std.Json, Eq, Show)
+struct WireOpMerge {
+    project_id: u64
+    iid: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct WireMergeResp {
+    state: str
+}
+
+@derive(std.Json, Eq, Show)
+struct WireOpLlm {
+    system_prompt: str
+    user_prompt: str
+    reasoning_effort: str
+    budget: pemo_core.Budget
+    used_tokens: u64
+    used_cost: f64
+}
+
+@derive(std.Json, Eq, Show)
+struct WireLlmResp {
+    content: str
+    reasoning_content: str
+    total_tokens: u64
+    cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+struct WireCreateJob {
+    recipe: str
+    target: pemo_core.TargetSpec
+    input_version: str
+    auto_merge: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WireCreateJobResp {
+    pub job_id: str
+    pub status: str
+    pub deduped: bool
+    pub job_token: str
+    pub trace_id: str
+}
+
+@derive(std.Json, Eq, Show)
+struct WireEntityLink {
+    link_kind: str
+    source_key: str
+    target_key: str
+    metadata_json: str
+}
+
+/// HTTP Orchestrator layer (FR-O-05, FR-R-01..FR-R-03): runner never touches PostgreSQL directly!
+pub layer HttpOrchestrator(cfg: RunnerHttpConfig): pemo_runner_sdk.OrchestratorSvc needs { ServiceHttp } {
+    fn get_context() -> pemo_runner_sdk.RunnerJobContext fails { pemo_core.PemoError } {
+        let (st, body) = ServiceHttp.call_json(cfg.orchestrator_url, .Get, "/v1/jobs/${cfg.job_id}/context", cfg.job_token, "", "")?
+        if st != 200 { fail decode_pemo_error(st, body) }
+        let w = try { std.json.decode<WireJobContext>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_orchestrator_response", "invalid context JSON")
+        }
+        pemo_runner_sdk.RunnerJobContext {
+            job_id: w.job_id
+            runner_id: cfg.runner_id.clone()
+            recipe: w.recipe
+            target: w.target
+            input_version: w.input_version
+            auto_merge: w.auto_merge
+            budget: w.budget
+            usage: w.usage
+            steps: w.steps
+        }
+    }
+
+    fn heartbeat() -> () fails { pemo_core.PemoError } {
+        let (st, body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/heartbeat", cfg.job_token, "", "{\"runner_id\":\"${cfg.runner_id}\"}")?
+        if st != 200 { fail decode_pemo_error(st, body) }
+    }
+
+    fn save_step(
+        step_name: str,
+        step_order: u64,
+        input_hash: str,
+        status: str,
+        output_json: str,
+        tokens_used: u64,
+        cost_usd: f64,
+    ) -> pemo_core.StepRecord fails { pemo_core.PemoError } {
+        let req_body = std.json.encode(WireSaveStep {
+            runner_id: cfg.runner_id.clone()
+            step_name: step_name.clone()
+            step_order
+            input_hash: input_hash.clone()
+            status: status.clone()
+            output_json: output_json.clone()
+            tokens_used
+            cost_usd
+        })
+        let (st, body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/steps", cfg.job_token, "", req_body)?
+        if st != 200 { fail decode_pemo_error(st, body) }
+        try { std.json.decode<pemo_core.StepRecord>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_orchestrator_response", "invalid step JSON")
+        }
+    }
+
+    fn complete(terminal_status: str) -> () fails { pemo_core.PemoError } {
+        let req_body = std.json.encode(WireComplete { runner_id: cfg.runner_id.clone(), status: terminal_status.clone() })
+        let (st, body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/complete", cfg.job_token, "", req_body)?
+        if st != 200 { fail decode_pemo_error(st, body) }
+    }
+
+    fn fail_job(error_code: str, error_message: str, retryable: bool) -> () fails { pemo_core.PemoError } {
+        let req_body = std.json.encode(WireFail {
+            runner_id: cfg.runner_id.clone()
+            error_code: error_code.clone()
+            error_message: error_message.clone()
+            retryable
+        })
+        let (st, body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/fail", cfg.job_token, "", req_body)?
+        if st != 200 { fail decode_pemo_error(st, body) }
+    }
+}
+
+/// HTTP GitLab Connector layer (FR-C-05, FR-R-04, FR-R-13):
+/// sends ONLY runner JWT + IdempotencyKey to `connector-gitlab`; holds ZERO GitLab credentials!
+pub layer HttpGitLab(cfg: RunnerHttpConfig): pemo_runner_sdk.GitLabSvc needs { ServiceHttp } {
+    fn get_delta(project_id: u64, ref_name: str, since: str, paths: str, exclude: str, existing: str) -> pemo_core.DeltaResponse fails { pemo_core.PemoError } {
+        let req_body = std.json.encode(WireOpDelta {
+            project_id
+            r#ref: ref_name.clone()
+            since: since.clone()
+            paths: paths.clone()
+            exclude: exclude.clone()
+            existing: existing.clone()
+        })
+        let (st, body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/get_delta", cfg.job_token, "", req_body)?
+        if st != 200 { fail decode_pemo_error(st, body) }
+        try { std.json.decode<pemo_core.DeltaResponse>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid get_delta JSON")
+        }
+    }
+
+    fn publish_verified(ctx: pemo_runner_sdk.RunnerJobContext, source_version: str, plan: pemo_runner_sdk.VerifiedDocsPlan) -> pemo_runner_sdk.PublishOutcome fails { pemo_core.PemoError } {
+        if plan.proof().is_empty() {
+            fail pemo_core.PemoError.make(422, "unverified_mutation", "missing verification proof")
+        }
+        let prefix = if ctx.recipe == "llm-docs" { "llm-docs" } else { ctx.recipe.clone() }
+        let short_ver = pemo_core.short_hex8(source_version)
+        let branch = "pemo/$prefix-$short_ver"
+        let base_key = "$prefix:${ctx.target.key}:$source_version"
+
+        let commit_req = std.json.encode(WireOpCommit {
+            project_id: ctx.target.project_id
+            branch: branch.clone()
+            start_branch: "main"
+            commit_message: "docs($prefix): refresh docs/llm for $short_ver"
+            actions: plan.actions.clone()
+        })
+        let (c_st, c_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/create_commit", cfg.job_token, "$base_key:commit", commit_req)?
+        if c_st != 200 { fail decode_pemo_error(c_st, c_body) }
+        let c_res = try { std.json.decode<WireCommitResp>(c_body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid commit JSON")
+        }
+
+        let mr_req = std.json.encode(WireOpMr {
+            project_id: ctx.target.project_id
+            source_branch: branch.clone()
+            target_branch: "main"
+            title: "docs($prefix): refresh docs/llm ($short_ver)"
+            description: plan.patch.summary.clone()
+        })
+        let (m_st, m_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/create_merge_request", cfg.job_token, "$base_key:mr", mr_req)?
+        if m_st != 200 { fail decode_pemo_error(m_st, m_body) }
+        let m_res = try { std.json.decode<WireMrResp>(m_body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid MR JSON")
+        }
+
+        let merged = if ctx.auto_merge {
+            let mg_req = std.json.encode(WireOpMerge { project_id: ctx.target.project_id, iid: m_res.iid })
+            let (g_st, g_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/merge_merge_request", cfg.job_token, "$base_key:merge", mg_req)?
+            if g_st != 200 { fail decode_pemo_error(g_st, g_body) }
+            let g_res = try { std.json.decode<WireMergeResp>(g_body)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid merge JSON")
+            }
+            g_res.state == "merged"
+        } else {
+            false
+        }
+
+        pemo_runner_sdk.PublishOutcome {
+            branch
+            commit_id: c_res.id
+            mr_iid: m_res.iid
+            mr_url: m_res.web_url
+            merged
+        }
+    }
+}
+
+/// HTTP LLM Proxy Connector layer (FR-L-01..FR-L-04): holds ZERO provider API keys!
+pub layer HttpLlm(cfg: RunnerHttpConfig): pemo_runner_sdk.LlmSvc needs { ServiceHttp } {
+    fn chat(system_prompt: str, user_prompt: str, reasoning_effort: str) -> pemo_runner_sdk.LlmCompletion fails { pemo_core.PemoError } {
+        let (ctx_st, ctx_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Get, "/v1/jobs/${cfg.job_id}/context", cfg.job_token, "", "")?
+        if ctx_st != 200 { fail decode_pemo_error(ctx_st, ctx_body) }
+        let ctx = try { std.json.decode<WireJobContext>(ctx_body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_orchestrator_response", "invalid context JSON")
+        }
+        let req_body = std.json.encode(WireOpLlm {
+            system_prompt: system_prompt.clone()
+            user_prompt: user_prompt.clone()
+            reasoning_effort: reasoning_effort.clone()
+            budget: ctx.budget
+            used_tokens: ctx.usage.tokens
+            used_cost: ctx.usage.cost_usd
+        })
+        let (st, body) = ServiceHttp.call_json(cfg.connector_llm_url, .Post, "/v1/op/chat_completions", cfg.job_token, "", req_body)?
+        if st != 200 { fail decode_pemo_error(st, body) }
+        let res = try { std.json.decode<WireLlmResp>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid LLM JSON")
+        }
+        pemo_runner_sdk.LlmCompletion {
+            content: res.content
+            reasoning_content: res.reasoning_content
+            total_tokens: res.total_tokens
+            cost_usd: res.cost_usd
+        }
+    }
+}
+
+/// Real workspace verifier (docs/contracts/llm-docs.md):
+/// materializes candidate docs files + scripts/check_docs.py into an isolated temp workspace
+/// and executes `python3 scripts/check_docs.py` when present!
+pub layer WorkspaceVerify: pemo_runner_sdk.VerifySvc needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn run_repo_docs_check(patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError } {
+        let td = try { std.r#test.TempDir.with_prefix("pemo-verify-")? } catch {
+            _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to create isolated verification workspace")
+        }
+        defer {
+            try { std.r#test.TempDir.close(move td)? } catch { _ => () }
+        }
+        let has_script = false
+        for rf in repo_files {
+            if rf.path == "scripts/check_docs.py" {
+                try {
+                    let sdir = td.join("scripts")?
+                    std.sys.Fs.make_dir_all(sdir)?
+                    let spath = td.join("scripts/check_docs.py")?
+                    std.sys.write_text(spath, rf.content)?
+                } catch {
+                    _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to materialize scripts/check_docs.py")
+                }
+                has_script = true
+            }
+        }
+        for pf in patch.files {
+            try {
+                let full = td.join(pf.path)?
+                let parent = try { std.path.parent(full)? } catch { std.NotFound {} => td.path() }
+                std.sys.Fs.make_dir_all(parent)?
+                std.sys.write_text(full, pf.content)?
+            } catch {
+                _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to materialize docs file ${pf.path}")
+            }
+        }
+        if has_script {
+            let cmd = std.sys.Command {
+                args: ["scripts/check_docs.py"]
+                cwd: td.path()
+                timeout_ns: 15_000_000_000
+                ..std.sys.command("python3")
+            }
+            let _ = try { std.sys.Process.run(cmd)? } catch {
+                std.sys.Nonzero { .. } => fail pemo_core.PemoError.make(422, "repo_check_failed", "repository check scripts/check_docs.py failed")
+                std.sys.IoError { .. } => fail pemo_core.PemoError.make(500, "repo_check_exec_error", "failed to execute scripts/check_docs.py")
+            }
+        }
+    }
+}
+
+/// Executes a claimed job over strict HTTP APIs through the isolated `caps: []` recipe.
+pub fn run_llm_docs_job_http(
+    cfg: RunnerHttpConfig,
+    since_version: str = "",
+) -> pemo_recipe_llm_docs.LlmDocsRunSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ServiceHttp } fails { pemo_core.PemoError } {
+    let (cl_st, cl_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/claim", cfg.job_token, "", "{\"runner_id\":\"${cfg.runner_id}\"}")?
+    if cl_st != 200 { fail decode_pemo_error(cl_st, cl_body) }
+
+    try {
+        provide {
+            HttpOrchestrator(cfg),
+            HttpGitLab(cfg),
+            HttpLlm(cfg),
+            WorkspaceVerify,
+        } {
+            pemo_recipe_llm_docs.execute(pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, since_version)?
+        }
+    } catch {
+        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } => {
+            let fail_body = std.json.encode(WireFail {
+                runner_id: cfg.runner_id.clone()
+                error_code: code.clone()
+                error_message: message.clone()
+                retryable
+            })
+            let _ = try {
+                ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/fail", cfg.job_token, "", fail_body)?
+            } catch {
+                fe => {
+                    std.sys.Stdio.eprintln("pemo-runner: fail report error (${fe.code}): ${fe.message}")
+                    (500u16, "")
+                }
+            }
+            fail pemo_core.PemoError { status, code, message, retryable, retry_after_ms }
+        }
+    }
+}
+
+/// HTTP Git-native trigger (FR-RW-01, FR-S-03, NFR-RW-01):
+/// 1. Resolves canonical `service_repo` mapping via Orchestrator (`GET /v1/links/service_repo/{service}` when `require_link == true`).
+/// 2. Calls `POST /v1/op/get_source_version` on `connector-gitlab` (0 file-content reads!).
+/// 3. Calls `POST /v1/jobs` on Orchestrator with control JWT.
+pub fn trigger_llm_docs_http(
+    orchestrator_url: str,
+    connector_gitlab_url: str,
+    control_token: str,
+    target: pemo_core.TargetSpec,
+    recipe: str = "llm-docs",
+    auto_merge: bool = true,
+    require_link: bool = false,
+) -> WireCreateJobResp needs { ServiceHttp } fails { pemo_core.PemoError } {
+    if require_link {
+        let (lk_st, lk_body) = ServiceHttp.call_json(orchestrator_url, .Get, "/v1/links/service_repo/${target.service}", control_token, "", "")?
+        if lk_st != 200 { fail decode_pemo_error(lk_st, lk_body) }
+        let link = try { std.json.decode<WireEntityLink>(lk_body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_orchestrator_response", "invalid entity link JSON")
+        }
+        if link.target_key != "${target.project_id}" {
+            fail pemo_core.PemoError.make(409, "mapping_mismatch", "service ${target.service} mapped to ${link.target_key}, not ${target.project_id}")
+        }
+    }
+    let sv_req = std.json.encode(WireOpSourceVersion {
+        project_id: target.project_id
+        r#ref: "main"
+        paths: pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS
+        exclude: pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS
+    })
+    let (sv_st, sv_body) = ServiceHttp.call_json(connector_gitlab_url, .Post, "/v1/op/get_source_version", control_token, "", sv_req)?
+    if sv_st != 200 { fail decode_pemo_error(sv_st, sv_body) }
+    let sv = try { std.json.decode<pemo_core.SourceVersionResponse>(sv_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid source_version JSON")
+    }
+    let job_req = std.json.encode(WireCreateJob {
+        recipe: recipe.clone()
+        target: target.clone()
+        input_version: sv.source_version
+        auto_merge
+    })
+    let (j_st, j_body) = ServiceHttp.call_json(orchestrator_url, .Post, "/v1/jobs", control_token, "", job_req)?
+    if j_st != 200 && j_st != 201 { fail decode_pemo_error(j_st, j_body) }
+    try { std.json.decode<WireCreateJobResp>(j_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_orchestrator_response", "invalid create_job JSON")
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BatchTriggerItemResult {
+    pub service: str
+    pub project_id: u64
+    pub ok: bool
+    pub job_id: str = ""
+    pub deduped: bool = false
+    pub error_code: str = ""
+}
+
+/// Batch multi-repo HTTP trigger with per-repository isolation (FR-BL-01, FR-BL-04, FR-BL-05).
+pub fn trigger_batch_http(
+    orchestrator_url: str,
+    connector_gitlab_url: str,
+    control_token: str,
+    targets: Vec<pemo_core.TargetSpec>,
+) -> Vec<BatchTriggerItemResult> needs { ServiceHttp } {
+    let results: Vec<BatchTriggerItemResult> = []
+    for t in targets {
+        let one = try {
+            let r = trigger_llm_docs_http(orchestrator_url, connector_gitlab_url, control_token, t)?
+            BatchTriggerItemResult {
+                service: t.service.clone()
+                project_id: t.project_id
+                ok: true
+                job_id: r.job_id
+                deduped: r.deduped
+            }
+        } catch {
+            e => BatchTriggerItemResult {
+                service: t.service.clone()
+                project_id: t.project_id
+                ok: false
+                error_code: e.code
+            }
+        }
+        results.push(one)
+    }
+    results
+}

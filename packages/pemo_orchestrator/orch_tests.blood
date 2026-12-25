@@ -1,0 +1,278 @@
+namespace pemo_orchestrator
+
+const TEST_PG_URL: str = "postgres://pemo:pemo@127.0.0.1:15432/pemo?sslmode=disable"
+
+fn target_for(key: str) -> pemo_core.TargetSpec {
+    pemo_core.TargetSpec {
+        key: key.clone()
+        project_id: 101
+        service: key.clone()
+        language: "python"
+    }
+}
+
+fn clean_target(mut conn: pg.Conn, key: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = conn.exec("DELETE FROM core.jobs WHERE target_key = $1", [pg.Param.text(key)], 0, .None)?
+    let _ = conn.exec("DELETE FROM core.actions WHERE target_key = $1", [pg.Param.text(key)], 0, .None)?
+}
+
+// Bad paths FIRST (tasks/02-orchestrator.md)
+
+test "bad path: forbidden k8s pod specs are rejected" {
+    let valid = build_runner_job_spec("job-1", "pemo/runner-llm-docs:dev")
+    validate_k8s_job_spec(valid)?
+
+    // SA token mounted
+    let sa = K8sJobSpec { automount_service_account_token: true, ..valid.clone() }
+    assert (try { validate_k8s_job_spec(sa)? }).is_err()
+
+    // Missing virtualized runtimeClass
+    let no_rc = K8sJobSpec { runtime_class_name: "", ..valid.clone() }
+    assert (try { validate_k8s_job_spec(no_rc)? }).is_err()
+
+    // >1 container
+    let two = K8sJobSpec { containers: [valid.containers[0].clone(), valid.containers[0].clone()], ..valid.clone() }
+    assert (try { validate_k8s_job_spec(two)? }).is_err()
+
+    // External secret env in runner
+    let sec = K8sJobSpec {
+        containers: [K8sContainerSpec { has_external_secret_env: true, ..valid.containers[0].clone() }]
+        ..valid.clone()
+    }
+    assert (try { validate_k8s_job_spec(sec)? }).is_err()
+}
+
+test "bad path: orchestrator dedupe, target lock race, cancel race, budget breach on live PG 16" {
+    provide { std.sys.Host } {
+        let conn = connect_pg(TEST_PG_URL)?
+        defer pg.Conn.close(move conn)
+        clean_target(mut conn, "orders-dedupe-test")?
+        let tgt = target_for("orders-dedupe-test")
+
+        // Unknown recipe rejected without persisting.
+        let bad_recipe = try {
+            create_or_dedupe_job(mut conn, CreateJobReq {
+                recipe: "evil-recipe"
+                target: tgt.clone()
+                input_version: "v1"
+            }, pemo_core.DEV_INTERNAL_SECRET, 1000)?
+        }
+        assert bad_recipe.is_err()
+
+        // Duplicate trigger returns same job_id (deduped: true).
+        let j1 = create_or_dedupe_job(mut conn, CreateJobReq {
+            recipe: "llm-docs"
+            target: tgt.clone()
+            input_version: "ver-aaa"
+            budget: pemo_core.Budget { max_turns: 2, max_tokens: 500, max_cost_usd: 0.5, deadline_sec: 600 }
+        }, pemo_core.DEV_INTERNAL_SECRET, 1000)?
+        assert !j1.deduped
+
+        let j1_dup = create_or_dedupe_job(mut conn, CreateJobReq {
+            recipe: "llm-docs"
+            target: tgt.clone()
+            input_version: "ver-aaa"
+        }, pemo_core.DEV_INTERNAL_SECRET, 1000)?
+        assert j1_dup.deduped
+        assert j1_dup.job_id == j1.job_id
+
+        // Target lock race: second job on same target_key cannot claim while j1 is running.
+        let j2 = create_or_dedupe_job(mut conn, CreateJobReq {
+            recipe: "llm-docs"
+            target: tgt.clone()
+            input_version: "ver-bbb"
+        }, pemo_core.DEV_INTERNAL_SECRET, 1000)?
+        let c1 = claim_job(mut conn, j1.job_id, "runner-1")?
+        assert c1.attempt == 1
+
+        let c2_race = try { claim_job(mut conn, j2.job_id, "runner-2")? }
+        assert c2_race.is_err()
+
+        // Step save + budget breach rejected atomically.
+        let s1 = save_step(mut conn, j1.job_id, SaveStepReq {
+            runner_id: "runner-1"
+            step_name: "analyze"
+            step_order: 1
+            input_hash: "h-in-1"
+            status: "completed"
+            output_json: r#"{"files":1}"#
+            tokens_used: 100
+            cost_usd: 0.1
+        })?
+        assert s1.status == "completed"
+
+        // Mismatched input_hash on completed step fails 409.
+        let mismatch = try {
+            save_step(mut conn, j1.job_id, SaveStepReq {
+                runner_id: "runner-1"
+                step_name: "analyze"
+                step_order: 1
+                input_hash: "h-different"
+                status: "completed"
+                output_json: r#"{"files":2}"#
+            })?
+        }
+        assert mismatch.is_err()
+
+        // Budget breach (tokens > 500) rejected.
+        let over_budget = try {
+            save_step(mut conn, j1.job_id, SaveStepReq {
+                runner_id: "runner-1"
+                step_name: "generate"
+                step_order: 2
+                input_hash: "h-in-2"
+                status: "completed"
+                output_json: r#"{}"#
+                tokens_used: 900
+                cost_usd: 0.1
+            })?
+        }
+        assert over_budget.is_err()
+
+        // Cancel blocks subsequent step writes.
+        cancel_job(mut conn, j1.job_id)?
+        let post_cancel = try {
+            save_step(mut conn, j1.job_id, SaveStepReq {
+                runner_id: "runner-1"
+                step_name: "verify"
+                step_order: 3
+                input_hash: "h-in-3"
+                status: "completed"
+                output_json: r#"{}"#
+            })?
+        }
+        assert post_cancel.is_err()
+    }
+}
+
+test "happy path: lease expiry resumes from saved step and trace records steps and cost" {
+    provide { std.sys.Host } {
+        let conn = connect_pg(TEST_PG_URL)?
+        defer pg.Conn.close(move conn)
+        clean_target(mut conn, "orders-resume-test")?
+
+        let j = create_or_dedupe_job(mut conn, CreateJobReq {
+            recipe: "llm-docs"
+            target: target_for("orders-resume-test")
+            input_version: "ver-resume"
+        }, pemo_core.DEV_INTERNAL_SECRET, 1000)?
+
+        let _ = claim_job(mut conn, j.job_id, "runner-a")?
+        let _ = save_step(mut conn, j.job_id, SaveStepReq {
+            runner_id: "runner-a"
+            step_name: "analyze"
+            step_order: 1
+            input_hash: "in-1"
+            status: "completed"
+            output_json: r#"{"base_sha":"1111"}"#
+            tokens_used: 0
+            cost_usd: 0.0
+        })?
+
+        // Simulate runner-a crash: expire lease in PG.
+        let _ = conn.exec(
+            "UPDATE core.jobs SET lease_until = NOW() - INTERVAL '5 seconds' WHERE job_id = $1",
+            [pg.Param.text(j.job_id)],
+            0,
+            .None,
+        )?
+        let reclaimed = expire_stale_leases(mut conn)?
+        assert reclaimed == 1
+
+        // runner-b resumes attempt 2 and sees saved step 1.
+        let c2 = claim_job(mut conn, j.job_id, "runner-b")?
+        assert c2.attempt == 2
+        let ctx = get_job_context(mut conn, j.job_id)?
+        assert ctx.steps.len() == 1
+        assert ctx.steps[0].step_name == "analyze"
+
+        let _ = save_step(mut conn, j.job_id, SaveStepReq {
+            runner_id: "runner-b"
+            step_name: "generate"
+            step_order: 2
+            input_hash: "in-2"
+            status: "completed"
+            output_json: r#"{"summary":"ok"}"#
+            tokens_used: 165
+            cost_usd: 0.01
+        })?
+        let art = save_artifact(mut conn, j.job_id, "generate", "application/json", std.bytes.of_str(r#"{"patch":"ok"}"#).view_of())?
+        assert art.size_bytes > 0
+        complete_job(mut conn, j.job_id, "runner-b", "completed")?
+
+        let tr = get_trace(mut conn, j.job_id)?
+        assert tr.status == "completed"
+        assert tr.steps.len() == 2
+        assert tr.usage.tokens == 165
+    }
+}
+
+test "bad path + happy path: OrchApp HTTP API authz, auto_merge persistence, entity_links, and trace" {
+    provide { std.sys.Host } {
+        let conn = connect_pg(TEST_PG_URL)?
+        defer pg.Conn.close(move conn)
+        clean_target(mut conn, "orders-http-api")?
+
+        let cfg = OrchConfig { db_url: TEST_PG_URL, internal_secret: pemo_core.DEV_INTERNAL_SECRET }
+        let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+        let ctrl_tok = pemo_core.sign_job_token(
+            pemo_core.JobClaims {
+                iss: pemo_core.ISSUER
+                sub: "orchestrator-control"
+                job_id: "control"
+                recipe: "control"
+                target: target_for("orders-http-api")
+                exp: now_s + 3600
+            },
+            pemo_core.DEV_INTERNAL_SECRET,
+        )?
+        let ctrl_hdr = "Authorization: Bearer $ctrl_tok\r\n"
+
+        provide { OrchApp(cfg) } {
+            // 401 without token.
+            assert http.call(.Post, "/v1/jobs", "", "{}").status == 401
+
+            // Entity links lookup: mapped 200, unmapped 404 (FR-S-03).
+            assert http.call(.Get, "/v1/links/service_repo/orders-service", ctrl_hdr).status == 200
+            assert http.call(.Get, "/v1/links/service_repo/unknown-service", ctrl_hdr).status == 404
+
+            // Create job with auto_merge=false via HTTP.
+            let c_resp = http.call(
+                .Post,
+                "/v1/jobs",
+                ctrl_hdr,
+                std.json.encode(CreateJobReq {
+                    recipe: "llm-docs"
+                    target: target_for("orders-http-api")
+                    input_version: "ver-http-1"
+                    auto_merge: false
+                }),
+            )
+            assert c_resp.status == 201
+            let c_body = match c_resp.body { .Text(t) => t.clone(), _ => "" }
+            let created = std.json.decode<CreateJobResp>(c_body)?
+            let run_hdr = "Authorization: Bearer ${created.job_token}\r\n"
+
+            // Bad path: runner token CANNOT create jobs, cancel jobs, or read other job's context (403).
+            assert http.call(.Post, "/v1/jobs", run_hdr, "{}").status == 403
+            assert http.call(.Post, "/v1/jobs/${created.job_id}/cancel", run_hdr, "{}").status == 403
+            assert http.call(.Get, "/v1/jobs/job-other/context", run_hdr).status == 403
+
+            // Runner claims, reads context (auto_merge=false persisted!), heartbeats with lease_until, completes.
+            assert http.call(.Post, "/v1/jobs/${created.job_id}/claim", run_hdr, r#"{"runner_id":"r-http"}"#).status == 200
+            let ctx_r = http.call(.Get, "/v1/jobs/${created.job_id}/context", run_hdr)
+            assert ctx_r.status == 200
+            let ctx_body = match ctx_r.body { .Text(t) => t.clone(), _ => "" }
+            let ctx = std.json.decode<JobContextResp>(ctx_body)?
+            assert !ctx.auto_merge
+
+            let hb_r = http.call(.Post, "/v1/jobs/${created.job_id}/heartbeat", run_hdr, r#"{"runner_id":"r-http"}"#)
+            assert hb_r.status == 200
+            let hb_body = match hb_r.body { .Text(t) => t.clone(), _ => "" }
+            assert hb_body.contains("lease_until")
+
+            assert http.call(.Post, "/v1/jobs/${created.job_id}/complete", run_hdr, r#"{"runner_id":"r-http","status":"awaiting_review"}"#).status == 200
+            assert http.call(.Get, "/v1/jobs/${created.job_id}/trace", ctrl_hdr).status == 200
+        }
+    }
+}

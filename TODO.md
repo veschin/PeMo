@@ -17,27 +17,27 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 ## Wave P0 -- core product
 
-- [ ] 01 Mock suite and topology -- `tasks/01-mock-suite.md` -- no deps -> G1 -- `scenarios/e0-mock-suite.feature`
+- [x] 01 Mock suite and topology -- `tasks/01-mock-suite.md` -- no deps -> G1 -- `scenarios/e0-mock-suite.feature`
   Bad paths: missing token, stale version, invalid effort, malformed input, idempotency conflict, concurrent replay, cap breach, host mismatch, crash (`TZ.md §3 FR-C-05, FR-C-06; §4 NFR-01, NFR-12`).
-- [ ] 02 Orchestrator -- `tasks/02-orchestrator.md` -- G1 -> G2 -- `scenarios/sdk-core.feature`
+- [x] 02 Orchestrator -- `tasks/02-orchestrator.md` -- G1 -> G2 -- `scenarios/sdk-core.feature`
   Bad paths: duplicate/concurrent trigger, malformed/unauthorized trigger, crash at insert/create boundary, forbidden pod spec, API timeout, lease expiry, lock race, cancel race, budget breach (`TZ.md §3 FR-O-01..FR-O-08; §4 NFR-02, NFR-10`).
-- [ ] 03 Connector SDK: design -- `tasks/03-connector-sdk-design.md` -- G1 -> G3 -- `scenarios/sdk-core.feature`
+- [x] 03 Connector SDK: design -- `tasks/03-connector-sdk-design.md` -- G1 -> G3 -- `scenarios/sdk-core.feature`
   Bad paths: invalid manifest, ambiguous fact, unmapped mock operation, partial sync, duplicate key, stale cursor, empty snapshot, unkeyed/conflicting mutation, reconciliation, permission denial, overload (`TZ.md §3 FR-C-01..FR-C-09; §4 NFR-01, NFR-10`).
-- [ ] 27 Git-native input version and batch connector snapshot -- `tasks/27-git-native-snapshot.md` -- G3 -> G27 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`
+- [x] 27 Git-native input version and batch connector snapshot -- `tasks/27-git-native-snapshot.md` -- G3 -> G27 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`
   Bad paths: docs-only commit job, new/deleted/renamed source missed, trigger get_file, invalid ref, over-limit snapshot, malformed snapshot, partial item (`TZ.md §11 FR-RW-01..FR-RW-03, NFR-RW-01`).
-- [ ] 04 Connector SDK: output artifacts -- `tasks/04-connector-sdk-outputs.md` -- G27 -> G4 -- `scenarios/sdk-core.feature`
+- [x] 04 Connector SDK: output artifacts -- `tasks/04-connector-sdk-outputs.md` -- G27 -> G4 -- `scenarios/sdk-core.feature`
   Bad paths: invalid manifest, unkeyed mutation, drift, nondeterminism, compile/DDL failure, wrong view, missing fields (`TZ.md §3 FR-C-02, FR-C-06, FR-S-02; §4 NFR-12`).
-- [ ] 05 Connector SDK: implementation -- `tasks/05-connector-sdk-implementation.md` -- G1,G4 -> G5 -- `scenarios/sdk-core.feature`
+- [x] 05 Connector SDK: implementation -- `tasks/05-connector-sdk-implementation.md` -- G1,G4 -> G5 -- `scenarios/sdk-core.feature`
   Bad paths: failed sync/partial write, duplicate key, crash before cursor, empty snapshot, unkeyed/conflicting mutation, crash after external call, permission/timeout, burst limit, SDK bypass, budget breach (`TZ.md §3 FR-C-01..FR-C-09; §4 NFR-01, NFR-10, NFR-11`).
-- [ ] 06 Runner SDK: design -- `tasks/06-runner-sdk-design.md` -- G2,G3 -> G6 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`
+- [x] 06 Runner SDK: design -- `tasks/06-runner-sdk-design.md` -- G2,G3 -> G6 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`
   Bad paths: mismatched types, direct DB/HTTP/secret, missing target, unsaved step, crash/resume, verification/connector failure, no gate, untrusted scope, budget breach, auto-merge/loop, artifact/Pi failure (`TZ.md §3 FR-R-01..FR-R-14; §4 NFR-05..NFR-12`).
-- [ ] 28 Runner batch snapshot and real model input -- `tasks/28-runner-batch-content.md` -- G6,G27 -> G28 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`, `scenarios/uc5-unit-tests.feature`
+- [x] 28 Runner batch snapshot and real model input -- `tasks/28-runner-batch-content.md` -- G6,G27 -> G28 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`, `scenarios/uc5-unit-tests.feature`
   Bad paths: duplicated reads, model lacks content, malformed output, path escape, crash duplicate, stale base, per-item mutation, dead abstraction (`TZ.md §11 FR-RW-03..FR-RW-06`).
-- [ ] 07 Runner SDK: implementation -- `tasks/07-runner-sdk-implementation.md` -- G2,G5,G6,G28 -> G7 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`
+- [x] 07 Runner SDK: implementation -- `tasks/07-runner-sdk-implementation.md` -- G2,G5,G6,G28 -> G7 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`
   Bad paths: kill before save, resume replay, failed gate, connector/provider error, budget breach, concurrent target, Pi crash, direct access, forbidden container, budget breach (`TZ.md §3 FR-R-01..FR-R-14; §4 NFR-01, NFR-05..NFR-11`).
-- [ ] 08 llm-docs: first implementation -- `tasks/08-llm-docs-implementation.md` -- G5,G6,G7 -> G8 -- `scenarios/uc4-llm-docs.feature`
+- [x] 08 llm-docs: first implementation -- `tasks/08-llm-docs-implementation.md` -- G5,G6,G7 -> G8 -- `scenarios/uc4-llm-docs.feature`
   Bad paths: auth/permission/missing mapping, mutation replay/conflict, LLM/provider error, direct access, code edit, failed check, no-op, loop, crash/resume, concurrent runner, provider outage, isolation (`TZ.md §3 FR-C-01..FR-R-14, FR-S-03; §4 NFR-01, NFR-07`).
-- [ ] 09 End-to-end P0 verification -- `tasks/09-e2e-p0-verification.md` -- G8 -> G9 -- `scenarios/e0-mock-suite.feature`, `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`
+- [x] 09 End-to-end P0 verification -- `tasks/09-e2e-p0-verification.md` -- G8 -> G9 -- `scenarios/e0-mock-suite.feature`, `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`
   Bad paths: chain break, cap breach, external credential, crash, forbidden pod, isolation leak, orphan cleanup, topology mismatch, missing measurement/budget/open gate/trace (`TZ.md §3 FR-O-01..FR-R-14; §4 NFR-01..NFR-13`).
 
 ## Wave P1 -- after G9

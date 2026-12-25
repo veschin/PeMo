@@ -1,0 +1,228 @@
+namespace pemo_connector
+
+pub const MAX_CONCURRENT_OPS: u64 = 8
+
+@derive(Eq, Show)
+pub struct ConnectorServerConfig {
+    pub mode: str
+    pub db_url: str
+    pub internal_secret: str
+    pub gitlab_token: str
+    pub llm_api_key: str
+    pub llm_model: str
+}
+
+// Operation request DTOs for POST /v1/op/{operation}.
+@derive(std.Json, Eq, Show)
+pub struct OpSourceVersionReq {
+    pub project_id: u64
+    pub r#ref: str = "main"
+    pub paths: str
+    pub exclude: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpDeltaReq {
+    pub project_id: u64
+    pub r#ref: str = "main"
+    pub since: str = ""
+    pub paths: str
+    pub exclude: str
+    pub existing: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpCommitReq {
+    pub project_id: u64
+    pub branch: str
+    pub start_branch: str = "main"
+    pub commit_message: str
+    pub actions: Vec<pemo_core.CommitAction>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpMrReq {
+    pub project_id: u64
+    pub source_branch: str
+    pub target_branch: str = "main"
+    pub title: str
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpMergeReq {
+    pub project_id: u64
+    pub iid: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpLlmChatReq {
+    pub system_prompt: str
+    pub user_prompt: str
+    pub reasoning_effort: str = "low"
+    pub budget: pemo_core.Budget
+    pub used_tokens: u64 = 0
+    pub used_cost: f64 = 0.0
+}
+
+fn conn_err_resp(e: pemo_core.PemoError) -> http.Response {
+    http.Response.text(e.status, e.envelope_json()).with_content_type("application/json")
+}
+
+fn connect_pg_conn(db_url: str) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pemo_core.PemoError } {
+    let cfg = try { pg.Config.from_url(db_url)? } catch { e => fail pg_fail(e) }
+    try { pg.connect(cfg)? } catch { e => fail pg_fail(e) }
+}
+
+/// HTTP handler for `POST /v1/op/{operation}` (FR-C-05..FR-C-09, FR-L-01..FR-L-04, NFR-03).
+/// Connectors are the ONLY services holding external tokens (`gitlab_token`, `llm_api_key`).
+pub fn handle_connector_request(
+    cfg: ConnectorServerConfig,
+    in_flight: std.sync.Shared<std.sync.Mutex<u64>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, UpstreamHttp } {
+    let path = std.text.from_utf8_lossy(req.path())
+    let method = req.method()
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+
+    if path == "/healthz" {
+        return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
+    }
+
+    if method != .Post || !path.starts_with("/v1/op/") {
+        return conn_err_resp(pemo_core.PemoError.make(404, "not_found", "unknown connector endpoint"))
+    }
+
+    // Enforce bounded concurrency per connector (max 8; shared.md / NFR-03).
+    let admitted = std.sync.Shared.with_mutex(in_flight, { mut n =>
+        if n >= MAX_CONCURRENT_OPS {
+            false
+        } else {
+            n += 1
+            true
+        }
+    })
+    if !admitted {
+        return conn_err_resp(pemo_core.PemoError.make(429, "connector_overloaded", "connector concurrency quota (8) exceeded", true, 500))
+    }
+    defer {
+        std.sync.Shared.with_mutex(in_flight, { mut n =>
+            if n > 0 { n -= 1 }
+        })
+    }
+
+    // Verify runner/control HS256 JWT.
+    let .Some(tok) = req.bearer() else {
+        return conn_err_resp(pemo_core.PemoError.make(401, "unauthorized", "missing bearer JWT"))
+    }
+    let now_sec = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+    let claims = try { pemo_core.verify_job_token(tok, cfg.internal_secret, now_sec)? } catch {
+        e => return conn_err_resp(e)
+    }
+
+    let op = path[7..path.len()].clone()
+
+    // Enforce connector mode isolation (`llm` serves only chat_completions; `gitlab` serves only GitLab ops).
+    if cfg.mode == "llm" && op != "chat_completions" {
+        return conn_err_resp(pemo_core.PemoError.make(404, "not_found", "operation $op not available on llm connector"))
+    }
+    if cfg.mode == "gitlab" && op == "chat_completions" {
+        return conn_err_resp(pemo_core.PemoError.make(404, "not_found", "operation $op not available on gitlab connector"))
+    }
+
+    // LLM Proxy connector operations (`connector-llm`).
+    if op == "chat_completions" {
+        let parsed = try { std.json.decode<OpLlmChatReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed chat_completions JSON"))
+        }
+        let res = try {
+            llm_chat_completions(
+                cfg.llm_api_key,
+                cfg.llm_model,
+                parsed.system_prompt,
+                parsed.user_prompt,
+                parsed.reasoning_effort,
+                parsed.budget,
+                parsed.used_tokens,
+                parsed.used_cost,
+            )?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    // GitLab connector operations (`connector-gitlab`).
+    if op == "get_source_version" {
+        let parsed = try { std.json.decode<OpSourceVersionReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed get_source_version JSON"))
+        }
+        if claims.sub != "orchestrator-control" {
+            try { enforce_permission(claims, parsed.project_id, "get_source_version")? } catch { e => return conn_err_resp(e) }
+        }
+        let res = try {
+            gitlab_get_source_version(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "get_delta" {
+        let parsed = try { std.json.decode<OpDeltaReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed get_delta JSON"))
+        }
+        try { enforce_permission(claims, parsed.project_id, "get_delta")? } catch { e => return conn_err_resp(e) }
+        let res = try {
+            gitlab_get_delta(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.since, parsed.paths, parsed.exclude, parsed.existing)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    // Keyed GitLab mutations require X-Idempotency-Key + PostgreSQL action audit log.
+    let key = try { pemo_core.IdempotencyKey.parse(req.header("x-idempotency-key") ?? "")? } catch {
+        e => return conn_err_resp(e)
+    }
+    let conn = try { connect_pg_conn(cfg.db_url)? } catch { e => return conn_err_resp(e) }
+    defer pg.Conn.close(move conn)
+
+    if op == "create_commit" {
+        let parsed = try { std.json.decode<OpCommitReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed create_commit JSON"))
+        }
+        let res = try {
+            gitlab_create_commit(mut conn, claims, cfg.gitlab_token, key, parsed.project_id, parsed.branch, parsed.start_branch, parsed.commit_message, parsed.actions)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "create_merge_request" {
+        let parsed = try { std.json.decode<OpMrReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed create_merge_request JSON"))
+        }
+        let res = try {
+            gitlab_create_merge_request(mut conn, claims, cfg.gitlab_token, key, parsed.project_id, parsed.source_branch, parsed.target_branch, parsed.title, parsed.description)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "merge_merge_request" {
+        let parsed = try { std.json.decode<OpMergeReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed merge_merge_request JSON"))
+        }
+        let res = try {
+            gitlab_merge_mr(mut conn, claims, cfg.gitlab_token, key, parsed.project_id, parsed.iid)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    conn_err_resp(pemo_core.PemoError.make(404, "not_found", "unknown connector operation: $op"))
+}
+
+pub layer ConnectorApp(cfg: ConnectorServerConfig): http.App needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, UpstreamHttp } {
+    let in_flight: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = b
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_connector_request(cfg, in_flight, req)
+    }
+}

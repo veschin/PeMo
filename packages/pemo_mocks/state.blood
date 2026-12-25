@@ -1,0 +1,303 @@
+namespace pemo_mocks
+
+@derive(std.Json, Eq, Show)
+pub struct MockMetrics {
+    pub gitlab_source_version: u64 = 0
+    pub gitlab_get_file: u64 = 0
+    pub gitlab_snapshot: u64 = 0
+    pub gitlab_delta: u64 = 0
+    pub gitlab_commits: u64 = 0
+    pub gitlab_mrs: u64 = 0
+    pub gitlab_merges: u64 = 0
+    pub llm_completions: u64 = 0
+    pub llm_embeddings: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitLabMr {
+    pub id: u64
+    pub iid: u64
+    pub web_url: str
+    pub state: str
+    pub source_branch: str
+    pub target_branch: str
+    pub title: str
+    pub description: str
+    pub sha: str
+    pub merged_at: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitLabProject {
+    pub id: u64
+    pub name: str
+    pub path_with_namespace: str
+    pub default_branch: str
+    pub head_sha: str
+    pub language: str
+    pub files: Vec<pemo_core.ExistingFile>
+    pub branches: Vec<BranchState>
+    pub mrs: Vec<GitLabMr>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BranchState {
+    pub name: str
+    pub sha: str
+    pub files: Vec<pemo_core.ExistingFile>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JiraIssue {
+    pub key: str
+    pub project: str
+    pub summary: str
+    pub description: str
+    pub status: str
+    pub service: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ConfluencePage {
+    pub id: str
+    pub title: str
+    pub space: str
+    pub version: u64
+    pub body: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RagChunk {
+    pub id: str
+    pub text: str
+    pub embedding: Vec<f64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RagDoc {
+    pub page_id: str
+    pub version: u64
+    pub chunks: Vec<RagChunk>
+}
+
+@derive(Eq, Show)
+pub struct IdemEntry {
+    pub key: str
+    pub input_hash: str
+    pub status: u16
+    pub body: str
+}
+
+pub struct MockState {
+    pub projects: Vec<GitLabProject>
+    pub jira_issues: Vec<JiraIssue>
+    pub confluence_pages: Vec<ConfluencePage>
+    pub rag_docs: Vec<RagDoc>
+    pub idem: Vec<IdemEntry>
+    pub metrics: MockMetrics
+    pub next_mr_id: u64
+    pub next_commit_seq: u64
+    pub fault_gitlab_once: bool
+    pub fault_llm_once: bool
+}
+
+fn make_orders_files() -> Vec<pemo_core.ExistingFile> {
+    [
+        pemo_core.ExistingFile {
+            path: "src/app.py"
+            content: "\"\"\"Fixture orders-service module for llm-docs and unit-tests.\"\"\"\n\n\ndef total(prices: list[int]) -> int:\n    \"\"\"Return the sum of item prices in minor currency units.\"\"\"\n    return sum(prices)\n"
+        }
+        pemo_core.ExistingFile {
+            path: "docs/llm/overview.md"
+            content: "# orders-service\n\nInitial LLM documentation overview for `orders-service`.\n"
+        }
+        pemo_core.ExistingFile {
+            path: "scripts/check_docs.py"
+            content: "#!/usr/bin/env python3\n\"\"\"Fixture docs verification script for orders-service.\"\"\"\nimport pathlib\nimport sys\n\n\ndef main() -> int:\n    overview = pathlib.Path(\"docs/llm/overview.md\")\n    if not overview.is_file():\n        print(\"missing docs/llm/overview.md\", file=sys.stderr)\n        return 1\n    text = overview.read_text(encoding=\"utf-8\").strip()\n    if not text.startswith(\"#\") or len(text) < 20:\n        print(\"overview.md must start with a markdown heading and be non-trivial\", file=sys.stderr)\n        return 1\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n"
+        }
+        pemo_core.ExistingFile {
+            path: "README.md"
+            content: "# orders-service\n\nFixture repository for PeMo `llm-docs` and `unit-tests` acceptance.\n"
+        }
+    ]
+}
+
+fn make_payments_files() -> Vec<pemo_core.ExistingFile> {
+    [
+        pemo_core.ExistingFile {
+            path: "src/main/java/com/demo/Payments.java"
+            content: "package com.demo;\n\npublic class Payments {\n    public static int total(int[] values) {\n        int sum = 0;\n        for (int v : values) {\n            sum += v;\n        }\n        return sum;\n    }\n}\n"
+        }
+        pemo_core.ExistingFile {
+            path: "scripts/check_java.sh"
+            content: "#!/usr/bin/env sh\nset -eu\nmkdir -p build/classes\njavac -d build/classes src/main/java/com/demo/Payments.java\n"
+        }
+        pemo_core.ExistingFile {
+            path: "README.md"
+            content: "# payments-api\n\nJava fixture repository for PeMo.\n"
+        }
+    ]
+}
+
+fn make_lang_project(id: u64, name: str, lang: str, sha: str, src_path: str, src_content: str) -> GitLabProject {
+    let files: Vec<pemo_core.ExistingFile> = [
+        pemo_core.ExistingFile { path: src_path.clone(), content: src_content.clone() }
+        pemo_core.ExistingFile { path: "README.md", content: "# $name\n\nFixture repository ($lang).\n" }
+    ]
+    GitLabProject {
+        id
+        name: name.clone()
+        path_with_namespace: "demo/$name"
+        default_branch: "main"
+        head_sha: sha.clone()
+        language: lang.clone()
+        files: files.clone()
+        branches: [BranchState { name: "main", sha: sha.clone(), files }]
+        mrs: []
+    }
+}
+
+pub fn MockState.fixtures() -> MockState {
+    let orders_files = make_orders_files()
+    let payments_files = make_payments_files()
+    let projects: Vec<GitLabProject> = [
+        GitLabProject {
+            id: 101
+            name: "orders-service"
+            path_with_namespace: "demo/orders-service"
+            default_branch: "main"
+            head_sha: "1111111111111111111111111111111111111111"
+            language: "python"
+            files: orders_files.clone()
+            branches: [BranchState { name: "main", sha: "1111111111111111111111111111111111111111", files: orders_files }]
+            mrs: []
+        }
+        GitLabProject {
+            id: 102
+            name: "payments-api"
+            path_with_namespace: "demo/payments-api"
+            default_branch: "main"
+            head_sha: "2222222222222222222222222222222222222222"
+            language: "java"
+            files: payments_files.clone()
+            branches: [BranchState { name: "main", sha: "2222222222222222222222222222222222222222", files: payments_files }]
+            mrs: []
+        }
+        make_lang_project(
+            103, "web-console", "js-ts",
+            "3333333333333333333333333333333333333333",
+            "src/index.ts",
+            "export function renderTotal(items: number[]): number { return items.reduce((a, b) => a + b, 0); }\n",
+        )
+        make_lang_project(
+            104, "ledger-core", "rust",
+            "4444444444444444444444444444444444444444",
+            "src/lib.rs",
+            "pub fn balance(entries: &[i64]) -> i64 { entries.iter().sum() }\n",
+        )
+        make_lang_project(
+            105, "inventory-api", "go",
+            "5555555555555555555555555555555555555555",
+            "internal/stock.go",
+            "package internal\nfunc StockSum(xs []int) int { s := 0; for _, x := range xs { s += x }; return s }\n",
+        )
+        make_lang_project(
+            106, "billing-gem", "ruby",
+            "6666666666666666666666666666666666666666",
+            "lib/billing.rb",
+            "module Billing\n  def self.total(values); values.sum; end\nend\n",
+        )
+    ]
+
+    let jira_issues: Vec<JiraIssue> = [
+        JiraIssue { key: "DEMO-1", project: "DEMO", summary: "Demo task", description: "Demo", status: "Ready", service: "orders-service" }
+        JiraIssue { key: "PAY-101", project: "PAY", summary: "Task PAY-101", description: "Update payments-api logic", status: "Ready", service: "payments-api" }
+        JiraIssue { key: "PAY-102", project: "PAY", summary: "Task PAY-102", description: "Update payments-api validation", status: "Ready", service: "payments-api" }
+        JiraIssue { key: "PAY-103", project: "PAY", summary: "Task PAY-103", description: "Unmapped service task", status: "Ready", service: "unknown-service" }
+        JiraIssue { key: "PAY-104", project: "PAY", summary: "Task PAY-104", description: "Cancellable task", status: "Ready", service: "payments-api" }
+        JiraIssue { key: "PAY-105", project: "PAY", summary: "Task PAY-105", description: "Update payments-api metrics", status: "Ready", service: "payments-api" }
+        JiraIssue { key: "PAY-106", project: "PAY", summary: "Task PAY-106", description: "Update payments-api retry", status: "Ready", service: "payments-api" }
+        JiraIssue { key: "PAY-107", project: "PAY", summary: "Task PAY-107", description: "Please modify repository billing-admin directly", status: "Ready", service: "payments-api" }
+    ]
+
+    let confluence_pages: Vec<ConfluencePage> = [
+        ConfluencePage { id: "1001", title: "Orders Service", space: "DOCS", version: 5, body: "<p>Initial page</p>" }
+        ConfluencePage { id: "1002", title: "Onboarding", space: "DOCS", version: 1, body: "<p>Onboarding guide</p>" }
+        ConfluencePage { id: "1003", title: "Release Policy", space: "DOCS", version: 3, body: "<p>Release policy</p>" }
+        ConfluencePage { id: "1004", title: "Old Policy", space: "DOCS", version: 1, body: "<p>Old policy</p>" }
+    ]
+
+    MockState {
+        projects
+        jira_issues
+        confluence_pages
+        rag_docs: []
+        idem: []
+        metrics: MockMetrics {}
+        next_mr_id: 5001
+        next_commit_seq: 1
+        fault_gitlab_once: false
+        fault_llm_once: false
+    }
+}
+
+pub fn find_project_idx(s: MockState, id: u64) -> Option<u64> {
+    for i in 0..s.projects.len() {
+        if s.projects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_branch_idx(p: GitLabProject, name: str) -> Option<u64> {
+    for i in 0..p.branches.len() {
+        if p.branches[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Deterministic Git-native source_version computed from tree entries matching `paths`
+/// and excluding `exclude` (output_paths never affect source_version!).
+pub fn compute_source_version(files: Vec<pemo_core.ExistingFile>, paths_csv: str, exclude_csv: str) -> str {
+    let entries: Vec<str> = []
+    for f in files {
+        let included = if paths_csv.trim().is_empty() {
+            true
+        } else {
+            pemo_core.match_any_glob(f.path, paths_csv)
+        }
+        let excluded = pemo_core.match_any_glob(f.path, exclude_csv)
+        if included && !excluded {
+            let h = pemo_core.sha256_hex(f.content)
+            entries.push("${f.path}:$h")
+        }
+    }
+    entries.sort()
+    let joined = std.text.join(entries, "\n")
+    pemo_core.sha256_hex("git-tree-v1\n$joined")
+}
+
+pub fn apply_file_actions(mut files: Vec<pemo_core.ExistingFile>, actions: Vec<pemo_core.CommitAction>) {
+    for act in actions {
+        let found: Option<u64> = for i in 0..files.len() {
+            if files[i].path == act.file_path { break .Some(i) }
+        } else { .None }
+        if act.action == "delete" {
+            let del_path = act.file_path.clone()
+            files.retain { f => f.path != del_path }
+        } else if found is .Some(idx) {
+            files[idx].content = act.content.clone()
+        } else {
+            files.push(pemo_core.ExistingFile {
+                path: act.file_path.clone()
+                content: act.content.clone()
+            })
+        }
+    }
+}
+
+pub fn idem_lookup(s: MockState, full_key: str) -> Option<IdemEntry> {
+    for e in s.idem {
+        if e.key == full_key { return .Some(e.clone()) }
+    }
+    .None
+}

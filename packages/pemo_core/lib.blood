@@ -1,0 +1,194 @@
+namespace pemo_core
+
+/// Canonical PeMo error envelope matching docs/contracts/shared.md.
+@derive(std.Json, Eq, Show)
+pub struct ErrorBody {
+    pub code: str
+    pub message: str
+    pub retryable: bool
+    pub retry_after_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorEnvelope {
+    pub error: ErrorBody
+}
+
+/// Typed domain failure across orchestrator, connectors, and runner.
+@derive(Eq, Show)
+pub struct PemoError {
+    pub status: u16
+    pub code: str
+    pub message: str
+    pub retryable: bool
+    pub retry_after_ms: u64
+}
+
+pub fn PemoError.make(status: u16, code: str, message: str, retryable: bool = false, retry_after_ms: u64 = 0) -> PemoError {
+    PemoError { status, code: code.clone(), message: message.clone(), retryable, retry_after_ms }
+}
+
+pub fn PemoError.envelope_json(e: PemoError) -> str {
+    std.json.encode(ErrorEnvelope {
+        error: ErrorBody {
+            code: e.code.clone()
+            message: e.message.clone()
+            retryable: e.retryable
+            retry_after_ms: e.retry_after_ms
+        }
+    })
+}
+
+/// Typed newtypes for IDs and keys (NFR-12).
+@derive(std.Json, Eq, Hash, Show)
+pub struct JobId {
+    pub value: str
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct TargetKey {
+    pub value: str
+}
+
+@derive(std.Json, Eq, Hash, Show)
+pub struct InputVersion {
+    pub value: str
+}
+
+/// Mandatory idempotency key for all external mutations (FR-C-06).
+@derive(std.Json, Eq, Hash, Show)
+pub struct IdempotencyKey {
+    pub value: str
+}
+
+pub fn IdempotencyKey.parse(raw: str) -> IdempotencyKey fails { PemoError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail PemoError.make(400, "idempotency_key_missing", "mutation requires non-empty idempotency key")
+    }
+    IdempotencyKey { value: trimmed }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TargetSpec {
+    pub key: str
+    pub project_id: u64
+    pub service: str
+    pub language: str = "python"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Budget {
+    pub max_turns: u64 = 4
+    pub max_tokens: u64 = 40000
+    pub max_cost_usd: f64 = 1.0
+    pub deadline_sec: u64 = 600
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Usage {
+    pub turns: u64 = 0
+    pub tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SourceVersionResponse {
+    pub r#ref: str
+    pub base_sha: str
+    pub source_version: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeltaFile {
+    pub path: str
+    pub file_path: str
+    pub content: str
+    pub change_kind: str
+    pub last_commit_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExistingFile {
+    pub path: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeltaResponse {
+    pub r#ref: str
+    pub base_sha: str
+    pub source_version: str
+    pub files: Vec<DeltaFile>
+    pub existing: Vec<ExistingFile>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SnapshotFile {
+    pub path: str
+    pub file_path: str
+    pub content: str
+    pub last_commit_id: str
+    pub r#ref: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SnapshotResponse {
+    pub r#ref: str
+    pub base_sha: str
+    pub files: Vec<SnapshotFile>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CommitAction {
+    pub action: str
+    pub file_path: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocsPatchFile {
+    pub path: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocsPatch {
+    pub files: Vec<DocsPatchFile>
+    pub summary: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StepRecord {
+    pub step_name: str
+    pub step_order: u64
+    pub input_hash: str
+    pub status: str
+    pub output_json: str
+    pub output_hash: str
+    pub tokens_used: u64
+    pub cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActionRecord {
+    pub idempotency_key: str
+    pub connector: str
+    pub operation: str
+    pub target_key: str
+    pub status: str
+    pub external_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TraceResponse {
+    pub job_id: str
+    pub recipe: str
+    pub target_key: str
+    pub input_version: str
+    pub status: str
+    pub trace_id: str
+    pub usage: Usage
+    pub steps: Vec<StepRecord>
+    pub actions: Vec<ActionRecord>
+}

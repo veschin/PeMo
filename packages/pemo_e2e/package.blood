@@ -1,0 +1,16 @@
+Package {
+    name: "pemo_e2e"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pemo_core", source: .Path { path: "../pemo_core" }, caps: [] }
+        Dep { name: "pemo_mocks", source: .Path { path: "../pemo_mocks" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "pemo_orchestrator", source: .Path { path: "../pemo_orchestrator" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "pemo_connector", source: .Path { path: "../pemo_connector" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "pemo_runner_sdk", source: .Path { path: "../pemo_runner_sdk" }, caps: [] }
+        Dep { name: "pemo_recipe_llm_docs", source: .Path { path: "../pemo_recipe_llm_docs" }, caps: [] }
+        Dep { name: "pemo_runner", source: .Path { path: "../pemo_runner" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

@@ -1,0 +1,920 @@
+namespace pemo_mocks
+
+// Wire DTOs for mock endpoints.
+@derive(std.Json, Eq, Show)
+struct CommitReq {
+    branch: str
+    start_branch: str = "main"
+    commit_message: str
+    actions: Vec<pemo_core.CommitAction>
+}
+
+@derive(std.Json, Eq, Show)
+struct CommitResp {
+    id: str
+    branch: str
+    actions: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct CreateMrReq {
+    source_branch: str
+    target_branch: str = "main"
+    title: str
+    description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct MergeResp {
+    state: str
+    merged_at: str
+}
+
+@derive(std.Json, Eq, Show)
+struct AdminFileEditReq {
+    action: str = "update"
+    file_path: str
+    content: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct FaultReq {
+    service: str
+}
+
+@derive(std.Json, Eq, Show)
+struct JiraSearchReq {
+    jql: str
+}
+
+@derive(std.Json, Eq, Show)
+struct JiraTransitionId {
+    id: str
+}
+
+@derive(std.Json, Eq, Show)
+struct JiraTransitionReq {
+    transition: JiraTransitionId
+}
+
+@derive(std.Json, Eq, Show)
+struct ConfVersion {
+    number: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct ConfStorage {
+    value: str
+}
+
+@derive(std.Json, Eq, Show)
+struct ConfBody {
+    storage: ConfStorage
+}
+
+@derive(std.Json, Eq, Show)
+struct ConfUpdateReq {
+    version: ConfVersion
+    title: str = ""
+    body: ConfBody
+}
+
+@derive(std.Json, Eq, Show)
+struct LlmMessage {
+    role: str
+    content: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct LlmTemplateKwargs {
+    reasoning_effort: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct LlmChatReq {
+    model: str = "pemo-chat"
+    messages: Vec<LlmMessage>
+    stream: bool = false
+    tools: Vec<str> = []
+    chat_template_kwargs: LlmTemplateKwargs = LlmTemplateKwargs {}
+}
+
+@derive(std.Json, Eq, Show)
+struct EmbedReq {
+    model: str = "pemo-embed"
+    input: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+struct LlmUsage {
+    prompt_tokens: u64
+    completion_tokens: u64
+    total_tokens: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct LlmChoiceMsg {
+    role: str
+    content: str
+    reasoning_content: str
+}
+
+@derive(std.Json, Eq, Show)
+struct LlmChoice {
+    index: u64
+    message: LlmChoiceMsg
+    finish_reason: str
+}
+
+@derive(std.Json, Eq, Show)
+struct LlmChatResp {
+    id: str
+    model: str
+    choices: Vec<LlmChoice>
+    usage: LlmUsage
+}
+
+@derive(std.Json, Eq, Show)
+struct RagPutReq {
+    version: u64
+    chunks: Vec<RagChunk>
+}
+
+@derive(std.Json, Eq, Show)
+struct RagPutResp {
+    page_id: str
+    version: u64
+    chunks: u64
+}
+
+fn json_resp(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+fn normalize_host(raw: str) -> str {
+    let trimmed = raw.trim()
+    let host_only = trimmed.split(":")
+    let h = if host_only.len() > 0 { host_only[0].clone() } else { "" }
+    let labels = h.split(".")
+    if labels.len() > 0 { labels[0].clone() } else { "" }
+}
+
+fn is_known_host(host: str) -> bool {
+    host == "mock-gitlab"
+        || host == "mock-jira"
+        || host == "mock-confluence"
+        || host == "mock-llm"
+        || host == "mock-trivy"
+        || host == "mock-svace"
+        || host == "mock-rag"
+}
+
+fn check_auth(req: http.Request, allow_private_token: bool) -> bool {
+    if req.bearer() is .Some(tok) {
+        if tok == pemo_core.FIXTURE_TOKEN { return true }
+    }
+    if allow_private_token {
+        if req.header("private-token") is .Some(pt) {
+            if pt == pemo_core.FIXTURE_TOKEN { return true }
+        }
+    }
+    false
+}
+
+fn query_param(raw_query: str, name: str) -> str {
+    if raw_query.is_empty() { return "" }
+    let pairs = raw_query.split("&")
+    for pair in pairs {
+        let kv = pair.split("=")
+        if kv.len() >= 1 && kv[0] == name {
+            let val = if kv.len() >= 2 { kv[1].clone() } else { "" }
+            let out = ""
+            std.enc.push_percent_decode_form_lossy(mut out, val)
+            return out
+        }
+    }
+    ""
+}
+
+fn decode_body_str(req: http.Request) -> str {
+    let raw = req.body_bytes()
+    std.text.from_utf8_lossy(raw)
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed {} => .None
+        std.Overflow {} => .None
+    }
+}
+
+fn handle_gitlab(mut s: MockState, method: http.Method, path: str, query: str, body: str, idem_key: str) -> http.Response {
+    if s.fault_gitlab_once {
+        s.fault_gitlab_once = false
+        return json_resp(503, r#"{"message":"503 Service Unavailable"}"#)
+    }
+
+    if path == "/api/v4/version" {
+        if method != .Get { return http.Response.wrong_method("GET") }
+        return json_resp(200, r#"{"version":"18.11.15","revision":"9035cc7408a","enterprise":false}"#)
+    }
+    if path == "/api/v4/projects" {
+        if method != .Get { return http.Response.wrong_method("GET") }
+        let items: Vec<str> = []
+        for p in s.projects {
+            items.push(
+                "{\"id\":${p.id},\"name\":\"${p.name}\",\"path_with_namespace\":\"${p.path_with_namespace}\",\"default_branch\":\"${p.default_branch}\"}"
+            )
+        }
+        return json_resp(200, "[${std.text.join(items, ",")}]")
+    }
+
+    if path.starts_with("/api/v4/projects/") {
+        let rest = path[17..path.len()].clone()
+        let segs = rest.split("/")
+        if segs.is_empty() { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+        let .Some(pid) = parse_u64_opt(segs[0]) else { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+        let .Some(pidx) = find_project_idx(s, pid) else { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+
+        // GET /api/v4/projects/{id}
+        if segs.len() == 1 {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            let p = s.projects[pidx]
+            return json_resp(200, "{\"id\":${p.id},\"name\":\"${p.name}\",\"path_with_namespace\":\"${p.path_with_namespace}\",\"default_branch\":\"${p.default_branch}\"}")
+        }
+
+        // GET /api/v4/projects/{id}/repository/branches/{branch}
+        if segs.len() == 4 && segs[1] == "repository" && segs[2] == "branches" {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            let bname = segs[3].clone()
+            let .Some(bidx) = find_branch_idx(s.projects[pidx], bname) else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let sha = s.projects[pidx].branches[bidx].sha.clone()
+            let short = if sha.len() >= 7 { sha[0..7].clone() } else { sha.clone() }
+            return json_resp(200, "{\"name\":\"$bname\",\"commit\":{\"id\":\"$sha\",\"short_id\":\"$short\"}}")
+        }
+
+        // GET /api/v4/projects/{id}/repository/files/{encoded_path}
+        if segs.len() == 4 && segs[1] == "repository" && segs[2] == "files" {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            s.metrics.gitlab_get_file += 1
+            let decoded = ""
+            std.enc.push_percent_decode_lossy(mut decoded, segs[3])
+            let ref_name = query_param(query, "ref")
+            let bname = if ref_name.is_empty() { "main" } else { ref_name }
+            let .Some(bidx) = find_branch_idx(s.projects[pidx], bname) else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let sha = s.projects[pidx].branches[bidx].sha.clone()
+            for f in s.projects[pidx].branches[bidx].files {
+                if f.path == decoded {
+                    let b64 = std.enc.base64_str(std.bytes.of_str(f.content).view_of(), .Standard)
+                    return json_resp(200, "{\"file_path\":\"${f.path}\",\"content\":\"$b64\",\"encoding\":\"base64\",\"last_commit_id\":\"$sha\"}")
+                }
+            }
+            return json_resp(404, r#"{"message":"404 Not Found"}"#)
+        }
+
+        // GET /api/v4/projects/{id}/repository/source_version
+        if segs.len() == 3 && segs[1] == "repository" && segs[2] == "source_version" {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            s.metrics.gitlab_source_version += 1
+            let ref_name = query_param(query, "ref")
+            let bname = if ref_name.is_empty() { "main" } else { ref_name }
+            let .Some(bidx) = find_branch_idx(s.projects[pidx], bname) else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let paths = query_param(query, "paths")
+            let exclude = query_param(query, "exclude")
+            let sha = s.projects[pidx].branches[bidx].sha.clone()
+            let files_copy = s.projects[pidx].branches[bidx].files.clone()
+            let sv = compute_source_version(files_copy, paths, exclude)
+            return http.Response.json(200, pemo_core.SourceVersionResponse {
+                r#ref: bname
+                base_sha: sha
+                source_version: sv
+            })
+        }
+
+        // GET /api/v4/projects/{id}/repository/snapshot
+        if segs.len() == 3 && segs[1] == "repository" && segs[2] == "snapshot" {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            s.metrics.gitlab_snapshot += 1
+            let ref_name = query_param(query, "ref")
+            let bname = if ref_name.is_empty() { "main" } else { ref_name }
+            let .Some(bidx) = find_branch_idx(s.projects[pidx], bname) else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let paths = query_param(query, "paths")
+            let exclude = query_param(query, "exclude")
+            let sha = s.projects[pidx].branches[bidx].sha.clone()
+            let out: Vec<pemo_core.SnapshotFile> = []
+            for f in s.projects[pidx].branches[bidx].files {
+                let inc = if paths.is_empty() { true } else { pemo_core.match_any_glob(f.path, paths) }
+                let exc = pemo_core.match_any_glob(f.path, exclude)
+                if inc && !exc {
+                    out.push(pemo_core.SnapshotFile {
+                        path: f.path.clone()
+                        file_path: f.path.clone()
+                        content: f.content.clone()
+                        last_commit_id: sha.clone()
+                        r#ref: bname.clone()
+                    })
+                }
+            }
+            return http.Response.json(200, pemo_core.SnapshotResponse {
+                r#ref: bname
+                base_sha: sha
+                files: out
+            })
+        }
+
+        // GET /api/v4/projects/{id}/repository/delta
+        if segs.len() == 3 && segs[1] == "repository" && segs[2] == "delta" {
+            if method != .Get { return http.Response.wrong_method("GET") }
+            s.metrics.gitlab_delta += 1
+            let ref_name = query_param(query, "ref")
+            let bname = if ref_name.is_empty() { "main" } else { ref_name }
+            let .Some(bidx) = find_branch_idx(s.projects[pidx], bname) else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let paths = query_param(query, "paths")
+            let exclude = query_param(query, "exclude")
+            let existing_glob = query_param(query, "existing")
+            let since = query_param(query, "since")
+            let sha = s.projects[pidx].branches[bidx].sha.clone()
+            let files_copy = s.projects[pidx].branches[bidx].files.clone()
+            let sv = compute_source_version(files_copy.clone(), paths, exclude)
+
+            let delta_files: Vec<pemo_core.DeltaFile> = []
+            let existing_files: Vec<pemo_core.ExistingFile> = []
+            for f in files_copy {
+                if !existing_glob.is_empty() && pemo_core.match_any_glob(f.path, existing_glob) {
+                    existing_files.push(f.clone())
+                }
+                let inc = if paths.is_empty() { true } else { pemo_core.match_any_glob(f.path, paths) }
+                let exc = pemo_core.match_any_glob(f.path, exclude)
+                if inc && !exc && since != sv && since != sha {
+                    delta_files.push(pemo_core.DeltaFile {
+                        path: f.path.clone()
+                        file_path: f.path.clone()
+                        content: f.content.clone()
+                        change_kind: if since.is_empty() { "new" } else { "changed" }
+                        last_commit_id: sha.clone()
+                    })
+                }
+            }
+            return http.Response.json(200, pemo_core.DeltaResponse {
+                r#ref: bname
+                base_sha: sha
+                source_version: sv
+                files: delta_files
+                existing: existing_files
+            })
+        }
+
+        // POST /api/v4/projects/{id}/repository/commits
+        if segs.len() == 3 && segs[1] == "repository" && segs[2] == "commits" {
+            if method != .Post { return http.Response.wrong_method("POST") }
+            let parsed = try {
+                std.json.decode<CommitReq>(body)?
+            } catch {
+                std.json.Bad { .. } => return json_resp(400, r#"{"message":"400 Bad Request"}"#)
+            }
+            let full_key = "gitlab:commit:${pid}:$idem_key"
+            let in_hash = pemo_core.sha256_hex(body)
+            if !idem_key.is_empty() {
+                if idem_lookup(s, full_key) is .Some(prev) {
+                    if prev.input_hash != in_hash {
+                        return json_resp(409, r#"{"message":"409 Conflict"}"#)
+                    }
+                    return json_resp(prev.status, prev.body)
+                }
+            }
+            s.metrics.gitlab_commits += 1
+            let start_b = if parsed.start_branch.is_empty() { "main" } else { parsed.start_branch.clone() }
+            let .Some(sb_idx) = find_branch_idx(s.projects[pidx], start_b) else {
+                return json_resp(404, r#"{"message":"404 Not Found"}"#)
+            }
+            let new_files = s.projects[pidx].branches[sb_idx].files.clone()
+            let act_count = parsed.actions.len()
+            apply_file_actions(mut new_files, parsed.actions)
+            s.next_commit_seq += 1
+            let new_sha = pemo_core.sha256_hex("commit:${pid}:${parsed.branch}:${s.next_commit_seq}:$in_hash")[0..40].clone()
+            if find_branch_idx(s.projects[pidx], parsed.branch) is .Some(ex_idx) {
+                s.projects[pidx].branches[ex_idx].sha = new_sha.clone()
+                s.projects[pidx].branches[ex_idx].files = new_files.clone()
+            } else {
+                s.projects[pidx].branches.push(BranchState {
+                    name: parsed.branch.clone()
+                    sha: new_sha.clone()
+                    files: new_files.clone()
+                })
+            }
+            if parsed.branch == "main" {
+                s.projects[pidx].head_sha = new_sha.clone()
+                s.projects[pidx].files = new_files
+            }
+            let resp_body = std.json.encode(CommitResp { id: new_sha, branch: parsed.branch, actions: act_count })
+            if !idem_key.is_empty() {
+                s.idem.push(IdemEntry { key: full_key, input_hash: in_hash, status: 201, body: resp_body.clone() })
+            }
+            return json_resp(201, resp_body)
+        }
+
+        // GET / POST /api/v4/projects/{id}/merge_requests
+        if segs.len() == 2 && segs[1] == "merge_requests" {
+            if method == .Get {
+                let want_state = query_param(query, "state")
+                let filtered: Vec<GitLabMr> = []
+                for mr in s.projects[pidx].mrs {
+                    if want_state.is_empty() || mr.state == want_state {
+                        filtered.push(mr.clone())
+                    }
+                }
+                return http.Response.json(200, filtered)
+            }
+            if method != .Post { return http.Response.wrong_method("GET, POST") }
+            let parsed = try {
+                std.json.decode<CreateMrReq>(body)?
+            } catch {
+                std.json.Bad { .. } => return json_resp(400, r#"{"message":"400 Bad Request"}"#)
+            }
+            let full_key = "gitlab:mr:${pid}:$idem_key"
+            let in_hash = pemo_core.sha256_hex(body)
+            if !idem_key.is_empty() {
+                if idem_lookup(s, full_key) is .Some(prev) {
+                    if prev.input_hash != in_hash {
+                        return json_resp(409, r#"{"message":"409 Conflict"}"#)
+                    }
+                    return json_resp(prev.status, prev.body)
+                }
+            }
+            s.metrics.gitlab_mrs += 1
+            let iid = s.projects[pidx].mrs.len() + 1
+            let mr_id = s.next_mr_id
+            s.next_mr_id += 1
+            let branch_sha = match find_branch_idx(s.projects[pidx], parsed.source_branch) {
+                .Some(bi) => s.projects[pidx].branches[bi].sha.clone()
+                .None => s.projects[pidx].head_sha.clone()
+            }
+            let ppath = s.projects[pidx].path_with_namespace.clone()
+            let mr = GitLabMr {
+                id: mr_id
+                iid
+                web_url: "http://mock-gitlab:8080/$ppath/-/merge_requests/$iid"
+                state: "opened"
+                source_branch: parsed.source_branch
+                target_branch: parsed.target_branch
+                title: parsed.title
+                description: parsed.description
+                sha: branch_sha
+            }
+            s.projects[pidx].mrs.push(mr.clone())
+            let resp_body = std.json.encode(mr)
+            if !idem_key.is_empty() {
+                s.idem.push(IdemEntry { key: full_key, input_hash: in_hash, status: 201, body: resp_body.clone() })
+            }
+            return json_resp(201, resp_body)
+        }
+
+        // PUT /api/v4/projects/{id}/merge_requests/{iid}/merge
+        if segs.len() == 4 && segs[1] == "merge_requests" && segs[3] == "merge" {
+            if method != .Put { return http.Response.wrong_method("PUT") }
+            let .Some(iid) = parse_u64_opt(segs[2]) else { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+            let full_key = "gitlab:merge:${pid}:${iid}:$idem_key"
+            let in_hash = pemo_core.sha256_hex("${pid}:${iid}:$body")
+            if !idem_key.is_empty() {
+                if idem_lookup(s, full_key) is .Some(prev) {
+                    if prev.input_hash != in_hash {
+                        return json_resp(409, r#"{"message":"409 Conflict"}"#)
+                    }
+                    return json_resp(prev.status, prev.body)
+                }
+            }
+            let mr_idx_opt: Option<u64> = for i in 0..s.projects[pidx].mrs.len() {
+                if s.projects[pidx].mrs[i].iid == iid { break .Some(i) }
+            } else { .None }
+            let .Some(mi) = mr_idx_opt else { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+            s.metrics.gitlab_merges += 1
+            let src_b = s.projects[pidx].mrs[mi].source_branch.clone()
+            let tgt_b = s.projects[pidx].mrs[mi].target_branch.clone()
+            if find_branch_idx(s.projects[pidx], src_b) is .Some(sbi) {
+                let merged_files = s.projects[pidx].branches[sbi].files.clone()
+                s.next_commit_seq += 1
+                let merge_sha = pemo_core.sha256_hex("merge:${pid}:${iid}:${s.next_commit_seq}")[0..40].clone()
+                if find_branch_idx(s.projects[pidx], tgt_b) is .Some(tbi) {
+                    s.projects[pidx].branches[tbi].files = merged_files.clone()
+                    s.projects[pidx].branches[tbi].sha = merge_sha.clone()
+                }
+                if tgt_b == "main" {
+                    s.projects[pidx].files = merged_files
+                    s.projects[pidx].head_sha = merge_sha
+                }
+            }
+            s.projects[pidx].mrs[mi].state = "merged"
+            s.projects[pidx].mrs[mi].merged_at = "2026-12-25T12:00:00Z"
+            let resp_body = std.json.encode(MergeResp { state: "merged", merged_at: "2026-12-25T12:00:00Z" })
+            if !idem_key.is_empty() {
+                s.idem.push(IdemEntry { key: full_key, input_hash: in_hash, status: 200, body: resp_body.clone() })
+            }
+            return json_resp(200, resp_body)
+        }
+    }
+
+    json_resp(404, r#"{"message":"404 Not Found"}"#)
+}
+
+fn handle_confluence(mut s: MockState, method: http.Method, path: str, query: str, body: str) -> http.Response {
+    if path == "/rest/api/space" || path == "/rest/api/space/DOCS" {
+        if method != .Get { return http.Response.wrong_method("GET") }
+        return json_resp(200, r#"{"id":1000,"key":"DOCS","name":"Documentation"}"#)
+    }
+    if path == "/rest/api/content/search" {
+        if method != .Get { return http.Response.wrong_method("GET") }
+        let cql = query_param(query, "cql")
+        let results: Vec<ConfluencePage> = []
+        for p in s.confluence_pages {
+            if cql.is_empty() || cql.contains(p.space) || cql.contains(p.title) {
+                results.push(p.clone())
+            }
+        }
+        return json_resp(200, "{\"results\":${std.json.encode(results)}}")
+    }
+    if path.starts_with("/rest/api/content/") {
+        let pid = path[18..path.len()].clone()
+        let found: Option<u64> = for i in 0..s.confluence_pages.len() {
+            if s.confluence_pages[i].id == pid { break .Some(i) }
+        } else { .None }
+        let .Some(idx) = found else {
+            return json_resp(404, r#"{"statusCode":404,"message":"Not Found"}"#)
+        }
+        if method == .Get {
+            let p = s.confluence_pages[idx]
+            return json_resp(200, "{\"id\":\"${p.id}\",\"title\":\"${p.title}\",\"space\":{\"key\":\"${p.space}\"},\"version\":{\"number\":${p.version}},\"body\":{\"storage\":{\"value\":\"${p.body}\"}}}")
+        }
+        if method == .Put {
+            let parsed = try {
+                std.json.decode<ConfUpdateReq>(body)?
+            } catch {
+                std.json.Bad { .. } => return json_resp(400, r#"{"statusCode":400,"message":"Bad Request"}"#)
+            }
+            let expected = s.confluence_pages[idx].version + 1
+            if parsed.version.number != expected {
+                return json_resp(409, r#"{"statusCode":409,"message":"Version must be incremented"}"#)
+            }
+            s.confluence_pages[idx].version = expected
+            if !parsed.title.is_empty() { s.confluence_pages[idx].title = parsed.title }
+            s.confluence_pages[idx].body = parsed.body.storage.value
+            let p = s.confluence_pages[idx]
+            return json_resp(200, "{\"id\":\"${p.id}\",\"title\":\"${p.title}\",\"version\":{\"number\":${p.version}}}")
+        }
+        if method == .Delete {
+            s.confluence_pages.retain { p => p.id != pid }
+            return http.Response.no_content()
+        }
+        return http.Response.wrong_method("GET, PUT, DELETE")
+    }
+    json_resp(404, r#"{"statusCode":404,"message":"Not Found"}"#)
+}
+
+fn handle_jira(mut s: MockState, method: http.Method, path: str, body: str) -> http.Response {
+    if path == "/rest/api/2/serverInfo" {
+        return json_resp(200, r#"{"baseUrl":"https://jira.example.com","version":"9.4.17","versionNumbers":[9,4,17],"deploymentType":"Server","serverTitle":"Jira"}"#)
+    }
+    if path == "/rest/api/2/myself" {
+        return json_resp(200, r#"{"name":"pemo-runner","displayName":"Pemo Runner"}"#)
+    }
+    if path == "/rest/api/2/issueLinkType" {
+        return json_resp(200, r#"{"issueLinkTypes":[{"id":"10000","name":"Relates","inward":"is related to","outward":"relates to"}]}"#)
+    }
+    if path == "/rest/api/2/search" {
+        if method != .Post { return http.Response.wrong_method("POST") }
+        let parsed = try {
+            std.json.decode<JiraSearchReq>(body)?
+        } catch {
+            std.json.Bad { .. } => return json_resp(400, r#"{"errorMessages":["Invalid JQL payload"],"errors":{}}"#)
+        }
+        if !parsed.jql.contains("=") {
+            return json_resp(400, r#"{"errorMessages":["Invalid JQL syntax"],"errors":{}}"#)
+        }
+        let matched: Vec<JiraIssue> = []
+        for iss in s.jira_issues {
+            if parsed.jql.contains(iss.project) { matched.push(iss.clone()) }
+        }
+        return json_resp(200, "{\"issues\":${std.json.encode(matched)}}")
+    }
+    if path.starts_with("/rest/api/2/issue/") {
+        let rest = path[18..path.len()].clone()
+        let segs = rest.split("/")
+        let key = segs[0].clone()
+        let found: Option<u64> = for i in 0..s.jira_issues.len() {
+            if s.jira_issues[i].key == key { break .Some(i) }
+        } else { .None }
+        let .Some(idx) = found else {
+            return json_resp(404, r#"{"errorMessages":["Issue does not exist"],"errors":{}}"#)
+        }
+        if segs.len() == 1 && method == .Get {
+            return http.Response.json(200, s.jira_issues[idx])
+        }
+        if segs.len() == 2 && segs[1] == "transitions" {
+            if method == .Get {
+                if key == "PAY-104" {
+                    return json_resp(200, r#"{"transitions":[{"id":"99","name":"Cancelled"}]}"#)
+                }
+                return json_resp(200, r#"{"transitions":[{"id":"21","name":"In Progress"},{"id":"31","name":"Done"}]}"#)
+            }
+            if method == .Post {
+                let parsed = try {
+                    std.json.decode<JiraTransitionReq>(body)?
+                } catch {
+                    std.json.Bad { .. } => return json_resp(400, r#"{"errorMessages":["Bad transition"],"errors":{}}"#)
+                }
+                if parsed.transition.id == "21" {
+                    s.jira_issues[idx].status = "In Progress"
+                    return http.Response.no_content()
+                }
+                if parsed.transition.id == "31" {
+                    s.jira_issues[idx].status = "Done"
+                    return http.Response.no_content()
+                }
+                if key == "PAY-104" && parsed.transition.id == "99" {
+                    s.jira_issues[idx].status = "Cancelled"
+                    return http.Response.no_content()
+                }
+                return json_resp(400, r#"{"errorMessages":["Invalid transition"],"errors":{}}"#)
+            }
+        }
+    }
+    json_resp(404, r#"{"errorMessages":["Not Found"],"errors":{}}"#)
+}
+
+fn match_fixture_service(prompt_text: str) -> Option<str> {
+    if prompt_text.contains("def total(prices") { return .Some("orders-service") }
+    if prompt_text.contains("public class Payments") { return .Some("payments-api") }
+    if prompt_text.contains("renderTotal(") { return .Some("web-console") }
+    if prompt_text.contains("pub fn balance(") { return .Some("ledger-core") }
+    if prompt_text.contains("func StockSum(") { return .Some("inventory-api") }
+    if prompt_text.contains("module Billing") { return .Some("billing-gem") }
+    .None
+}
+
+fn handle_llm(mut s: MockState, method: http.Method, path: str, body: str) -> http.Response {
+    if s.fault_llm_once {
+        s.fault_llm_once = false
+        return json_resp(503, r#"{"error":{"message":"upstream provider unavailable","type":"server_error","code":"provider_unavailable"}}"#)
+    }
+    if path == "/v1/models" {
+        if method != .Get { return http.Response.wrong_method("GET") }
+        return json_resp(200, r#"{"object":"list","data":[{"id":"pemo-chat","object":"model","created":1798062909,"owned_by":"pemo","max_model_len":270336}]}"#)
+    }
+    if path == "/v1/embeddings" {
+        if method != .Post { return http.Response.wrong_method("POST") }
+        s.metrics.llm_embeddings += 1
+        let cnt = try {
+            let er = std.json.decode<EmbedReq>(body)?
+            if er.input.is_empty() { 1u64 } else { er.input.len() }
+        } catch {
+            std.json.Bad { .. } => 1u64
+        }
+        let items: Vec<str> = []
+        for i in 0..cnt {
+            items.push("{\"index\":$i,\"embedding\":[0.1,0.2,0.3]}")
+        }
+        let toks = cnt * 8
+        return json_resp(200, "{\"data\":[${std.text.join(items, ",")}],\"usage\":{\"prompt_tokens\":$toks,\"total_tokens\":$toks}}")
+    }
+    if path == "/v1/chat/completions" {
+        if method != .Post { return http.Response.wrong_method("POST") }
+        let parsed = try {
+            std.json.decode<LlmChatReq>(body)?
+        } catch {
+            std.json.Bad { .. } => return json_resp(400, r#"{"error":{"message":"malformed JSON body","type":"invalid_request_error","code":"bad_request"}}"#)
+        }
+        if parsed.chat_template_kwargs.reasoning_effort == "medium" {
+            return json_resp(400, r#"{"error":{"message":"reasoning_effort must be one of low, high, xhigh, off","type":"invalid_request_error","code":"invalid_reasoning_effort"}}"#)
+        }
+        let all_text = ""
+        for m in parsed.messages {
+            all_text.push(m.content)
+            all_text.push("\n")
+        }
+        let .Some(service) = match_fixture_service(all_text) else {
+            return json_resp(422, r#"{"error":{"message":"fixture source content not found","type":"invalid_request_error","code":"fixture_unmatched"}}"#)
+        }
+
+        s.metrics.llm_completions += 1
+        let patch_json = if all_text.contains("docs/llm/") {
+            std.json.encode(pemo_core.DocsPatch {
+                files: [pemo_core.DocsPatchFile {
+                    path: "docs/llm/overview.md"
+                    content: "# $service\n\nOverview generated by mock LLM from actual repository source.\n"
+                }]
+                summary: "fixture docs patch for $service"
+            })
+        } else if all_text.contains("tests/test_app.py") || all_text.contains("src/test/java") {
+            std.json.encode(pemo_core.DocsPatch {
+                files: [pemo_core.DocsPatchFile {
+                    path: "tests/test_app.py"
+                    content: "from app import total\n\ndef test_total():\n    assert total([1, 2, 3]) == 6\n"
+                }]
+                summary: "fixture unit tests"
+            })
+        } else {
+            std.json.encode(pemo_core.DocsPatch {
+                files: [pemo_core.DocsPatchFile {
+                    path: "docs/llm/overview.md"
+                    content: "# $service\n\nOverview generated by mock LLM from actual repository source.\n"
+                }]
+                summary: "fixture docs patch for $service"
+            })
+        }
+
+        if parsed.stream {
+            let chunk = "data: {\"id\":\"chatcmpl-mock\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"analyzed\",\"content\":${std.json.encode(patch_json)}}}]}\n\ndata: {\"id\":\"chatcmpl-mock\",\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45,\"total_tokens\":165}}\n\ndata: [DONE]\n\n"
+            return http.Response.text(200, move chunk).with_content_type("text/event-stream")
+        }
+        return http.Response.json(200, LlmChatResp {
+            id: "chatcmpl-${s.metrics.llm_completions}"
+            model: parsed.model
+            choices: [LlmChoice {
+                index: 0
+                message: LlmChoiceMsg {
+                    role: "assistant"
+                    content: patch_json
+                    reasoning_content: "analyzed source content for $service"
+                }
+                finish_reason: "stop"
+            }]
+            usage: LlmUsage { prompt_tokens: 120, completion_tokens: 45, total_tokens: 165 }
+        })
+    }
+    json_resp(404, r#"{"error":{"message":"not found","type":"invalid_request_error","code":"not_found"}}"#)
+}
+
+fn handle_trivy(method: http.Method, path: str, query: str) -> http.Response {
+    if path != "/api/v1/findings" { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+    if method != .Get { return http.Response.wrong_method("GET") }
+    let proj = query_param(query, "project")
+    if proj == "101" {
+        return json_resp(200, r#"[{"id":"CVE-2026-0001","project_id":101,"severity":"HIGH","package":"openssl","installed_version":"3.0.1","fixed_version":"3.0.2","file":"src/app.py"}]"#)
+    }
+    if proj == "102" {
+        return json_resp(200, r#"[{"id":"CVE-2026-0001","project_id":102,"severity":"HIGH","package":"jackson","installed_version":"2.15.0","fixed_version":"2.17.0","file":"src/main/java/com/demo/Payments.java"}]"#)
+    }
+    json_resp(404, r#"{"message":"404 Not Found"}"#)
+}
+
+fn handle_svace(method: http.Method, path: str, query: str) -> http.Response {
+    if path != "/svace/findings" { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+    if method != .Get { return http.Response.wrong_method("GET") }
+    let proj = query_param(query, "project")
+    if proj == "102" {
+        return json_resp(200, r#"[{"id":"SVACE-0001","project_id":102,"severity":"HIGH","package":"payments","installed_version":"1.0","fixed_version":"1.1","file":"src/main/java/com/demo/Payments.java"}]"#)
+    }
+    json_resp(404, r#"{"message":"404 Not Found"}"#)
+}
+
+fn handle_rag(mut s: MockState, method: http.Method, path: str, body: str, idem_key: str) -> http.Response {
+    if path == "/api/v1/documents" {
+        if method != .Get { return http.Response.wrong_method("GET") }
+        return http.Response.json(200, s.rag_docs)
+    }
+    if path.starts_with("/api/v1/documents/") {
+        let page_id = path[18..path.len()].clone()
+        if page_id.is_empty() { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+        let found: Option<u64> = for i in 0..s.rag_docs.len() {
+            if s.rag_docs[i].page_id == page_id { break .Some(i) }
+        } else { .None }
+        if method == .Get {
+            let .Some(idx) = found else { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+            return http.Response.json(200, s.rag_docs[idx])
+        }
+        if method == .Delete {
+            let .Some(_) = found else { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+            s.rag_docs.retain { d => d.page_id != page_id }
+            return http.Response.no_content()
+        }
+        if method == .Put {
+            let parsed = try {
+                std.json.decode<RagPutReq>(body)?
+            } catch {
+                std.json.Bad { .. } => return json_resp(400, r#"{"message":"400 Bad Request"}"#)
+            }
+            let full_key = "rag:put:${page_id}:$idem_key"
+            let in_hash = pemo_core.sha256_hex(body)
+            if !idem_key.is_empty() {
+                if idem_lookup(s, full_key) is .Some(prev) {
+                    if prev.input_hash != in_hash {
+                        return json_resp(409, r#"{"message":"409 Conflict"}"#)
+                    }
+                    return json_resp(prev.status, prev.body)
+                }
+            }
+            let chunk_count = parsed.chunks.len()
+            let doc = RagDoc { page_id: page_id.clone(), version: parsed.version, chunks: parsed.chunks }
+            if found is .Some(idx) {
+                s.rag_docs[idx] = doc
+            } else {
+                s.rag_docs.push(doc)
+            }
+            let resp_body = std.json.encode(RagPutResp { page_id, version: parsed.version, chunks: chunk_count })
+            if !idem_key.is_empty() {
+                s.idem.push(IdemEntry { key: full_key, input_hash: in_hash, status: 200, body: resp_body.clone() })
+            }
+            return json_resp(200, resp_body)
+        }
+        return http.Response.wrong_method("GET, PUT, DELETE")
+    }
+    json_resp(404, r#"{"message":"404 Not Found"}"#)
+}
+
+pub fn dispatch(mut s: MockState, req: http.Request) -> http.Response {
+    let raw_host = normalize_host(req.header("host") ?? "")
+    let host = if is_known_host(raw_host) {
+        raw_host
+    } else {
+        normalize_host(req.header("x-mock-host") ?? "")
+    }
+    let path = std.text.from_utf8_lossy(req.path())
+    let query = std.text.from_utf8_lossy(req.query())
+    let method = req.method()
+    let body = decode_body_str(req)
+    let idem_key = req.header("x-idempotency-key") ?? ""
+
+    if path == "/healthz" {
+        return json_resp(200, r#"{"ok":true}"#)
+    }
+
+    if !is_known_host(host) {
+        return json_resp(404, r#"{"message":"404 Unknown Mock Host"}"#)
+    }
+
+    let allow_pt = host == "mock-gitlab"
+    if !check_auth(req, allow_pt) {
+        if host == "mock-jira" {
+            return json_resp(401, r#"{"errorMessages":["Unauthorized"],"errors":{}}"#)
+        }
+        if host == "mock-confluence" {
+            return json_resp(401, r#"{"statusCode":401,"message":"Unauthorized"}"#)
+        }
+        return json_resp(401, r#"{"message":"401 Unauthorized"}"#)
+    }
+
+    // Admin endpoints (fixture token already verified).
+    if path == "/_admin/reset" {
+        if method != .Post { return http.Response.wrong_method("POST") }
+        s = MockState.fixtures()
+        return json_resp(200, r#"{"ok":true}"#)
+    }
+    if path == "/_admin/metrics" {
+        if method != .Get { return http.Response.wrong_method("GET") }
+        return http.Response.json(200, s.metrics)
+    }
+    if path == "/_admin/fault" {
+        if method != .Post { return http.Response.wrong_method("POST") }
+        let parsed = try {
+            std.json.decode<FaultReq>(body)?
+        } catch {
+            std.json.Bad { .. } => return json_resp(400, r#"{"message":"400 Bad Request"}"#)
+        }
+        if parsed.service == "gitlab" { s.fault_gitlab_once = true }
+        if parsed.service == "llm" { s.fault_llm_once = true }
+        return json_resp(200, r#"{"ok":true}"#)
+    }
+    if path.starts_with("/_admin/gitlab/projects/") && path.ends_with("/files") && method == .Post {
+        let mid = path[24..(path.len() - 6)].clone()
+        let .Some(pid) = parse_u64_opt(mid) else { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+        let .Some(pidx) = find_project_idx(s, pid) else { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
+        let parsed = try {
+            std.json.decode<AdminFileEditReq>(body)?
+        } catch {
+            std.json.Bad { .. } => return json_resp(400, r#"{"message":"400 Bad Request"}"#)
+        }
+        let act = pemo_core.CommitAction { action: parsed.action, file_path: parsed.file_path, content: parsed.content }
+        let new_files = s.projects[pidx].files.clone()
+        apply_file_actions(mut new_files, [act])
+        s.next_commit_seq += 1
+        let new_sha = pemo_core.sha256_hex("admin:${pid}:${s.next_commit_seq}")[0..40].clone()
+        s.projects[pidx].files = new_files.clone()
+        s.projects[pidx].head_sha = new_sha.clone()
+        if find_branch_idx(s.projects[pidx], "main") is .Some(bi) {
+            s.projects[pidx].branches[bi].files = new_files
+            s.projects[pidx].branches[bi].sha = new_sha.clone()
+        }
+        return json_resp(200, "{\"ok\":true,\"head_sha\":\"$new_sha\"}")
+    }
+
+    if host == "mock-gitlab" { return handle_gitlab(mut s, method, path, query, body, idem_key) }
+    if host == "mock-confluence" { return handle_confluence(mut s, method, path, query, body) }
+    if host == "mock-jira" { return handle_jira(mut s, method, path, body) }
+    if host == "mock-llm" { return handle_llm(mut s, method, path, body) }
+    if host == "mock-trivy" { return handle_trivy(method, path, query) }
+    if host == "mock-svace" { return handle_svace(method, path, query) }
+    if host == "mock-rag" { return handle_rag(mut s, method, path, body, idem_key) }
+
+    json_resp(404, r#"{"message":"404 Not Found"}"#)
+}

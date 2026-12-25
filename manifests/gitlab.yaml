@@ -1,0 +1,40 @@
+name: gitlab
+contract_version: 1
+schedule: "*/5 * * * *"
+entities:
+  - name: repository
+    stable_key: project_id
+    fields:
+      - name: project_id
+        type: u64
+      - name: path_with_namespace
+        type: str
+      - name: default_branch
+        type: str
+      - name: head_sha
+        type: str
+operations:
+  - name: get_source_version
+    kind: read
+    batch: true
+    idempotent: false
+  - name: get_snapshot
+    kind: read
+    batch: true
+    idempotent: false
+  - name: get_delta
+    kind: read
+    batch: true
+    idempotent: false
+  - name: create_commit
+    kind: mutate
+    batch: true
+    idempotent: true
+  - name: create_merge_request
+    kind: mutate
+    batch: false
+    idempotent: true
+  - name: merge_merge_request
+    kind: mutate
+    batch: false
+    idempotent: true

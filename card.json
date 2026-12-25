@@ -1,0 +1,37 @@
+{
+  "pin": {
+    "file": "card.json",
+    "revision": "blood-p0",
+    "turn": "owner-approved-2026-12-25"
+  },
+  "picture": "PeMo Blood workspace (pemo_core, pemo_mocks, pemo_orchestrator, pemo_connector, pemo_runner, pemo_recipe_llm_docs caps:[], pemo_e2e) delivering PoC-0..2 -> Wave P0 MVP (end-to-end llm-docs) -> P1..P5 -> P6 audit",
+  "result": "Working PeMo on Blood 0.0.22 (workspace.blood, pkg/http, pkg/pg, pkg/yaml, needs/fails, caps/grants) with Wave P0 end-to-end llm-docs MVP and zero overengineering from archive/implementation",
+  "changes": [
+    "TZ.md: append dated §14 Blood language stack adaptation without altering §1-§13",
+    "workspace.blood and packages/pemo_*: Blood implementation replacing Rust crates",
+    "docs/contracts/{storage.sql,orchestrator-api.md,connector-sdk.md,runner-sdk.md}: frozen P0 contracts",
+    "tests/fixtures/{llm-docs,java-fix} and deploy/{compose,k8s,images}: Blood topology and fixtures"
+  ],
+  "stays": [
+    "All TZ.md §1-§13 FR/NFR requirements, Gherkin scenarios, batch budgets, and isolation",
+    "PostgreSQL 16 as single service store, no file/object storage, no pi-durable",
+    "docs/contracts/{shared,mock-wire,llm-docs,unit-tests}.md wire and fixture contracts"
+  ],
+  "poc": "PoC-0 (blood 0.0.22 + clang 21 native macOS arm64 + PG 16), PoC-1 (live pg tx commit/rollback + http loopback + yaml), PoC-2 (compile-time caps:[] rejection of std.sys.Net)",
+  "mvp": "Wave P0 end-to-end llm-docs: Git-native get_source_version (0 file reads) -> 1 get_delta -> real source prompt to mock-llm -> docs/llm/** verify -> 1 commit/MR/merge -> no-op on repeat & docs-only",
+  "risks": [
+    "Blood 0.0.22 pre-alpha: unaudited crypto/TLS, evolving std/pkg APIs, compile-time ownership edge cases"
+  ],
+  "assumptions": [
+    "Work proceeds on branch blood-p0 in ~/work/PeMo",
+    "Local PostgreSQL 16 runs in Docker (Colima) for real DB verification",
+    "Waves P1-P5 start only after Wave P0 MVP passes end-to-end audit"
+  ],
+  "acceptance": [
+    "blood check, blood test, and blood build pass across workspace.blood",
+    "Every Wave P0 task (01..09, 27, 28) passes bad-path and happy-path tests against live PostgreSQL 16 and mock suite",
+    "Measured request budgets match NFR-RW-01 (trigger reads=0, delta=1, llm=1, commit/MR/merge=1 each)",
+    "Compile-time caps:[] isolation and sealed verification gate verified by negative tests",
+    "Independent review and final P0 audit pass"
+  ]
+}

@@ -1,0 +1,50 @@
+namespace pemo_e2e
+
+pub const E2E_PG_URL: str = "postgres://pemo:pemo@127.0.0.1:15432/pemo?sslmode=disable"
+pub const ORCH_URL: str = "http://orchestrator:9000"
+pub const CONN_GL_URL: str = "http://connector-gitlab:8080"
+pub const CONN_LLM_URL: str = "http://connector-llm:8080"
+
+fn resp_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone()
+        .Bytes(bs) => std.text.from_utf8_lossy(bs.view_of())
+        _ => ""
+    }
+}
+
+/// In-process HTTP service router wiring `pemo_runner.ServiceHttp` strictly through
+/// `pemo_orchestrator.OrchApp` and `pemo_connector.ConnectorApp` (ZERO direct DB/secret access in runner!).
+pub layer InProcessMesh(
+    orch_cfg: pemo_orchestrator.OrchConfig,
+    gl_cfg: pemo_connector.ConnectorServerConfig,
+    llm_cfg: pemo_connector.ConnectorServerConfig,
+): pemo_runner.ServiceHttp needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    pemo_connector.UpstreamHttp,
+} {
+    fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let hdrs = ""
+        if !bearer_token.is_empty() { hdrs.push("Authorization: Bearer $bearer_token\r\n") }
+        if !idem_key.is_empty() { hdrs.push("X-Idempotency-Key: $idem_key\r\n") }
+        if base_url == ORCH_URL {
+            let r = provide { pemo_orchestrator.OrchApp(orch_cfg) } {
+                http.call(method, path, hdrs, body)
+            }
+            return (r.status, resp_text(r))
+        }
+        if base_url == CONN_GL_URL {
+            let r = provide { pemo_connector.ConnectorApp(gl_cfg) } {
+                http.call(method, path, hdrs, body)
+            }
+            return (r.status, resp_text(r))
+        }
+        if base_url == CONN_LLM_URL {
+            let r = provide { pemo_connector.ConnectorApp(llm_cfg) } {
+                http.call(method, path, hdrs, body)
+            }
+            return (r.status, resp_text(r))
+        }
+        fail pemo_core.PemoError.make(403, "policy_blocked", "runner egress outside allowed connectors blocked: $base_url")
+    }
+}

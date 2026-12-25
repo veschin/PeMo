@@ -1,0 +1,244 @@
+namespace pemo_connector
+
+@derive(std.Json, Eq, Show)
+pub struct SyncFactItem {
+    pub entity_key: str
+    pub version_hash: str
+    pub payload_json: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SyncOutcome {
+    pub run_id: str
+    pub items_new: u64
+    pub items_changed: u64
+    pub items_missing: u64
+    pub cursor_after: str
+}
+
+/// Optional lifecycle hook inside the sync transaction (e.g. validation or fault testing).
+pub service SyncCheckpoint {
+    fn before_commit() -> () fails { pemo_core.PemoError }
+}
+
+pub layer SyncCheckpoint.Noop: SyncCheckpoint {
+    fn before_commit() -> () fails { pemo_core.PemoError } {
+        ()
+    }
+}
+
+fn pg_fail(e: pg.Error) -> pemo_core.PemoError {
+    match e {
+        pg.Error.Server(err) => pemo_core.PemoError.make(500, "db_error", err.message, true, 500)
+        _ => pemo_core.PemoError.make(503, "db_unavailable", "PostgreSQL failure in connector", true, 500)
+    }
+}
+
+fn cell_str(row: Vec<Option<Vec<u8>>>, idx: u64) -> str {
+    if idx >= row.len() { return "" }
+    match row[idx] {
+        .Some(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .None => ""
+    }
+}
+
+fn cell_u64(row: Vec<Option<Vec<u8>>>, idx: u64) -> u64 {
+    try { std.num.parse_u64(cell_str(row, idx))? } catch {
+        std.Malformed {} => 0
+        std.Overflow {} => 0
+    }
+}
+
+fn is_ident_part(part: str) -> bool {
+    if part.is_empty() || part.len() > 63 { return false }
+    let bytes = std.bytes.of_str(part)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let alpha = (b >= 'a' && b <= 'z') || b == '_'
+        let digit = b >= '0' && b <= '9'
+        if i == 0 && !alpha { return false }
+        if !alpha && !digit { return false }
+    }
+    true
+}
+
+/// Strictly validates schema-qualified table identifier (`schema.table`) against SQL injection.
+pub fn validate_table_ident(table_name: str) -> () fails { pemo_core.PemoError } {
+    let parts = table_name.split(".")
+    if parts.len() != 2 || !is_ident_part(parts[0]) || !is_ident_part(parts[1]) {
+        fail pemo_core.PemoError.make(400, "invalid_table_identifier", "invalid SQL table identifier: $table_name")
+    }
+}
+
+/// Atomic connector sync (FR-C-01..FR-C-04):
+/// commits facts + mark_missing + cursor + unique connector_runs audit row in one PG transaction.
+/// On failure or suspicious empty snapshot, previous facts, missing_since, and cursor stay untouched.
+pub fn run_atomic_sync(
+    mut conn: pg.Conn,
+    connector: str,
+    contract_ver: u64,
+    table_name: str,
+    cursor_after: str,
+    items: Vec<SyncFactItem>,
+    allow_empty: bool = false,
+) -> SyncOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, SyncCheckpoint } fails { pemo_core.PemoError } {
+    validate_table_ident(table_name)?
+    let ts_ns = std.sys.Clock.now()
+    let run_id = "run-${pemo_core.sha256_hex("$connector:$cursor_after:${items.len()}:$ts_ns")[0..16]}"
+
+    let prev_cur_q = try {
+        conn.query(
+            "SELECT cursor_value FROM core.connector_cursors WHERE connector = $1",
+            [pg.Param.text(connector)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_fail(e) }
+    let cursor_before = if prev_cur_q.rows.is_empty() { "" } else { cell_str(prev_cur_q.rows[0], 0) }
+
+    // Guard against suspicious empty snapshot (FR-C-03).
+    if items.is_empty() && !allow_empty {
+        let active_q = try {
+            conn.query("SELECT COUNT(*)::bigint FROM $table_name WHERE missing_since IS NULL", [], 0, .None)?
+        } catch { e => fail pg_fail(e) }
+        let active_cnt = if active_q.rows.is_empty() { 0u64 } else { cell_u64(active_q.rows[0], 0) }
+        if active_cnt > 0 {
+            let cv_s = "$contract_ver"
+            try {
+                let _ = conn.exec(
+                    "INSERT INTO core.connector_runs (run_id, connector, contract_ver, status, cursor_before, error_code, error_message, finished_at) VALUES ($1, $2, $3::int, 'failed', $4, 'empty_snapshot_rejected', 'unexpected empty snapshot refused', NOW())",
+                    [pg.Param.text(run_id), pg.Param.text(connector), pg.Param.text(cv_s), pg.Param.text(cursor_before)],
+                    0,
+                    .None,
+                )?
+            } catch {
+                pe => std.sys.Stdio.eprintln("connector_runs failure log error: $pe")
+            }
+            fail pemo_core.PemoError.make(422, "empty_snapshot_rejected", "empty snapshot refused while active facts exist")
+        }
+    }
+
+    // Deduplicate incoming keys deterministically (last wins in batch).
+    let dedup_keys: Vec<str> = []
+    let dedup_items: Vec<SyncFactItem> = []
+    for it in items {
+        let found: Option<u64> = for i in 0..dedup_keys.len() {
+            if dedup_keys[i] == it.entity_key { break .Some(i) }
+        } else { .None }
+        if found is .Some(idx) {
+            dedup_items[idx] = it.clone()
+        } else {
+            dedup_keys.push(it.entity_key.clone())
+            dedup_items.push(it.clone())
+        }
+    }
+
+    let tx_res = try {
+        conn.tx { mut tx =>
+            let new_cnt: u64 = 0
+            let chg_cnt: u64 = 0
+            for it in dedup_items {
+                let ex = tx.query(
+                    "SELECT version_hash, (missing_since IS NOT NULL)::text FROM $table_name WHERE entity_key = $1",
+                    [pg.Param.text(it.entity_key)],
+                    0,
+                    .None,
+                )?
+                let kind = if ex.rows.is_empty() {
+                    new_cnt += 1
+                    "new"
+                } else {
+                    let prev_h = cell_str(ex.rows[0], 0)
+                    let was_missing = cell_str(ex.rows[0], 1) == "true"
+                    if prev_h != it.version_hash || was_missing {
+                        chg_cnt += 1
+                        "changed"
+                    } else {
+                        "unchanged"
+                    }
+                }
+                let _ = tx.exec(
+                    "INSERT INTO $table_name (entity_key, payload_json, version_hash, change_kind, missing_since, updated_at) VALUES ($1, $2::jsonb, $3, $4, NULL, NOW()) ON CONFLICT (entity_key) DO UPDATE SET payload_json = EXCLUDED.payload_json, version_hash = EXCLUDED.version_hash, change_kind = EXCLUDED.change_kind, missing_since = NULL, updated_at = NOW()",
+                    [pg.Param.text(it.entity_key), pg.Param.text(it.payload_json), pg.Param.text(it.version_hash), pg.Param.text(kind)],
+                    0,
+                    .None,
+                )?
+            }
+
+            SyncCheckpoint.before_commit()?
+
+            // Mark absent active keys as missing atomically.
+            let all_active = tx.query(
+                "SELECT entity_key FROM $table_name WHERE missing_since IS NULL",
+                [],
+                0,
+                .None,
+            )?
+            let miss_cnt: u64 = 0
+            for r in all_active.rows {
+                let k = cell_str(r, 0)
+                if !dedup_keys.contains(k) {
+                    let _ = tx.exec(
+                        "UPDATE $table_name SET change_kind = 'missing', missing_since = NOW(), updated_at = NOW() WHERE entity_key = $1",
+                        [pg.Param.text(k)],
+                        0,
+                        .None,
+                    )?
+                    miss_cnt += 1
+                }
+            }
+
+            let _ = tx.exec(
+                "INSERT INTO core.connector_cursors (connector, cursor_value, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (connector) DO UPDATE SET cursor_value = EXCLUDED.cursor_value, updated_at = NOW()",
+                [pg.Param.text(connector), pg.Param.text(cursor_after)],
+                0,
+                .None,
+            )?
+
+            let cv_s = "$contract_ver"
+            let n_s = "$new_cnt"
+            let c_s = "$chg_cnt"
+            let m_s = "$miss_cnt"
+            let _ = tx.exec(
+                "INSERT INTO core.connector_runs (run_id, connector, contract_ver, status, cursor_before, cursor_after, items_new, items_changed, items_missing, finished_at) VALUES ($1, $2, $3::int, 'succeeded', $4, $5, $6::int, $7::int, $8::int, NOW())",
+                [
+                    pg.Param.text(run_id)
+                    pg.Param.text(connector)
+                    pg.Param.text(cv_s)
+                    pg.Param.text(cursor_before)
+                    pg.Param.text(cursor_after)
+                    pg.Param.text(n_s)
+                    pg.Param.text(c_s)
+                    pg.Param.text(m_s)
+                ],
+                0,
+                .None,
+            )?
+
+            SyncOutcome {
+                run_id: run_id.clone()
+                items_new: new_cnt
+                items_changed: chg_cnt
+                items_missing: miss_cnt
+                cursor_after: cursor_after.clone()
+            }
+        }?
+    } catch {
+        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } => {
+            let cv_s = "$contract_ver"
+            try {
+                let _ = conn.exec(
+                    "INSERT INTO core.connector_runs (run_id, connector, contract_ver, status, cursor_before, error_code, error_message, finished_at) VALUES ($1, $2, $3::int, 'failed', $4, $5, $6, NOW())",
+                    [pg.Param.text(run_id), pg.Param.text(connector), pg.Param.text(cv_s), pg.Param.text(cursor_before), pg.Param.text(code), pg.Param.text(message)],
+                    0,
+                    .None,
+                )?
+            } catch {
+                pe => std.sys.Stdio.eprintln("connector_runs failure log error: $pe")
+            }
+            fail pemo_core.PemoError { status, code, message, retryable, retry_after_ms }
+        }
+        e => fail pg_fail(e)
+    }
+    tx_res
+}

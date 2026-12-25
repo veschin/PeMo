@@ -1,0 +1,77 @@
+namespace pemo_orchestrator
+
+/// Kubernetes Job container specification (FR-O-02, FR-R-10).
+@derive(std.Json, Eq, Show)
+pub struct K8sContainerSpec {
+    pub name: str
+    pub image: str
+    pub run_as_non_root: bool = true
+    pub read_only_root_fs: bool = true
+    pub cpu_request: str
+    pub cpu_limit: str
+    pub mem_request: str
+    pub mem_limit: str
+    pub has_external_secret_env: bool = false
+    pub has_writable_workspace_emptydir: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct K8sJobSpec {
+    pub k8s_namespace: str = "pemo"
+    pub job_name: str
+    pub runtime_class_name: str = "pemo-sandbox"
+    pub automount_service_account_token: bool = false
+    pub ttl_seconds_after_finished: u64 = 600
+    pub containers: Vec<K8sContainerSpec>
+}
+
+pub fn build_runner_job_spec(job_id: str, image: str) -> K8sJobSpec {
+    K8sJobSpec {
+        k8s_namespace: "pemo"
+        job_name: "pemo-job-${pemo_core.short_hex8(pemo_core.sha256_hex(job_id))}"
+        runtime_class_name: "pemo-sandbox"
+        automount_service_account_token: false
+        ttl_seconds_after_finished: 600
+        containers: [K8sContainerSpec {
+            name: "runner"
+            image: image.clone()
+            run_as_non_root: true
+            read_only_root_fs: true
+            cpu_request: "100m"
+            cpu_limit: "500m"
+            mem_request: "128Mi"
+            mem_limit: "384Mi"
+            has_external_secret_env: false
+            has_writable_workspace_emptydir: true
+        }]
+    }
+}
+
+/// Validates Kubernetes Job spec against TZ §3 FR-O-02, FR-R-10, NFR-05, NFR-13.
+pub fn validate_k8s_job_spec(spec: K8sJobSpec) -> () fails { pemo_core.PemoError } {
+    if spec.containers.len() != 1 {
+        fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "job pod must have exactly one runner container")
+    }
+    if spec.automount_service_account_token {
+        fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "ServiceAccount token mounting is forbidden")
+    }
+    if spec.runtime_class_name != "pemo-sandbox" {
+        fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "virtualized runtimeClassName pemo-sandbox is required")
+    }
+    if spec.ttl_seconds_after_finished == 0 || spec.ttl_seconds_after_finished > 3600 {
+        fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "valid ttlSecondsAfterFinished is required")
+    }
+    let c = spec.containers[0]
+    if !c.run_as_non_root || !c.read_only_root_fs {
+        fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "runner container must be non-root with read-only rootfs")
+    }
+    if c.has_external_secret_env {
+        fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "external secrets are forbidden in runner containers")
+    }
+    if !c.has_writable_workspace_emptydir {
+        fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "writable emptyDir workspace is required")
+    }
+    if c.cpu_request.is_empty() || c.cpu_limit.is_empty() || c.mem_request.is_empty() || c.mem_limit.is_empty() {
+        fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "CPU and memory requests and limits are required")
+    }
+}

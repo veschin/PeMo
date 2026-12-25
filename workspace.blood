@@ -1,0 +1,18 @@
+Workspace {
+    toolchain: "0.0.22"
+    members: [
+        "packages/pemo_core"
+        "packages/pemo_mocks"
+        "packages/pemo_orchestrator"
+        "packages/pemo_connector"
+        "packages/pemo_runner_sdk"
+        "packages/pemo_recipe_llm_docs"
+        "packages/pemo_runner"
+        "packages/pemo_e2e"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

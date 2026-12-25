@@ -297,3 +297,26 @@ This section is part of the product contract for all tasks.
   zero per-file reads, zero secret leakage. Results are observed from a clean
   state, independently reviewed, and record the environment limits (sandbox
   memory, available toolchain, mock GitLab).
+
+## 14. Blood language stack adaptation (2026-12-25)
+
+Approved addendum replacing the Rust implementation stack in §2 and §5 with
+Blood while keeping every functional, non-functional, contract, isolation,
+and request-budget requirement of §1–§13 unchanged.
+
+- FR-BLD-01. Orchestrator, connectors, runner SDK, mock suite, and recipes
+  are implemented in a Blood workspace (`workspace.blood`, pinned toolchain
+  `0.0.22`) using first-party `pkg/http`, `pkg/pg`, and `pkg/yaml`.
+- FR-BLD-02. Runner recipe packages MUST declare `caps: []` and interact with
+  orchestrator and connectors strictly through Blood `service` effects
+  (`needs`/`fails`). Direct DB (`pkg/pg`), raw HTTP (`http.Client`), secret
+  env reads, or host filesystem escape in recipes MUST be rejected at compile
+  time by Blood capability checking (`service_wiring`).
+- FR-BLD-03. Verification before mutation (`FR-R-13`) MUST be enforced at
+  compile time via a sealed verification token whose constructor is private
+  to the verification gate.
+- NFR-BLD-01. Pre-alpha Blood `0.0.22` cryptography/TLS is unaudited:
+  in-cluster/mock traffic uses cleartext HTTP/PG within isolated networks;
+  external HTTPS providers (Wave P5) terminate TLS via an audited proxy or
+  explicitly documented non-production test boundary. No overengineering or
+  dead abstractions from `archive/implementation` are carried over.

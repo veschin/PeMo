@@ -1,0 +1,364 @@
+# PeMo Blood Kubernetes topology: namespaces, quotas, mocks (port 8080),
+# virtualized RuntimeClass, NetworkPolicy, and isolated 1-container runner Job template.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pemo
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pemo-mocks
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: pemo-quota
+  namespace: pemo
+spec:
+  hard:
+    requests.cpu: "4"
+    limits.cpu: "8"
+    requests.memory: 4Gi
+    limits.memory: 8Gi
+    pods: "16"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: pemo-limits
+  namespace: pemo
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+      default:
+        cpu: 500m
+        memory: 256Mi
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: pemo-sandbox
+handler: kata
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pemo-mocks
+  namespace: pemo-mocks
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pemo-mocks
+  template:
+    metadata:
+      labels:
+        app: pemo-mocks
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: mocks
+          image: pemo/mocks:dev
+          ports:
+            - containerPort: 8080
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-gitlab
+  namespace: pemo-mocks
+spec:
+  selector: { app: pemo-mocks }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-jira
+  namespace: pemo-mocks
+spec:
+  selector: { app: pemo-mocks }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-confluence
+  namespace: pemo-mocks
+spec:
+  selector: { app: pemo-mocks }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-llm
+  namespace: pemo-mocks
+spec:
+  selector: { app: pemo-mocks }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-trivy
+  namespace: pemo-mocks
+spec:
+  selector: { app: pemo-mocks }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-svace
+  namespace: pemo-mocks
+spec:
+  selector: { app: pemo-mocks }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-rag
+  namespace: pemo-mocks
+spec:
+  selector: { app: pemo-mocks }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: pemo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: postgres }
+  template:
+    metadata:
+      labels: { app: postgres }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports: [{ containerPort: 5432 }]
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: pemo
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432, targetPort: 5432 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator
+  namespace: pemo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: orchestrator }
+  template:
+    metadata:
+      labels: { app: orchestrator }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: orchestrator
+          image: pemo/orchestrator:dev
+          ports: [{ containerPort: 9000 }]
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator
+  namespace: pemo
+spec:
+  selector: { app: orchestrator }
+  ports: [{ port: 9000, targetPort: 9000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: connector-gitlab
+  namespace: pemo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: connector-gitlab }
+  template:
+    metadata:
+      labels: { app: connector-gitlab }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: connector-gitlab
+          image: pemo/connector:dev
+          env:
+            - { name: PEMO_CONNECTOR_MODE, value: gitlab }
+            - { name: PEMO_CONNECTOR_PORT, value: "8080" }
+            - { name: PEMO_GITLAB_URL, value: http://mock-gitlab.pemo-mocks.svc.cluster.local:8080 }
+          ports: [{ containerPort: 8080 }]
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: connector-gitlab
+  namespace: pemo
+spec:
+  selector: { app: connector-gitlab }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: connector-llm
+  namespace: pemo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: connector-llm }
+  template:
+    metadata:
+      labels: { app: connector-llm }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: connector-llm
+          image: pemo/connector:dev
+          env:
+            - { name: PEMO_CONNECTOR_MODE, value: llm }
+            - { name: PEMO_CONNECTOR_PORT, value: "8080" }
+            - { name: PEMO_LLM_BASE_URL, value: http://mock-llm.pemo-mocks.svc.cluster.local:8080 }
+          ports: [{ containerPort: 8080 }]
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: connector-llm
+  namespace: pemo
+spec:
+  selector: { app: connector-llm }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+# Runner pods can talk ONLY to orchestrator:9000, connector-gitlab:8080, connector-llm:8080, and DNS.
+# Zero direct external egress and zero PostgreSQL access (FR-R-10, NFR-05).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pemo-runner-egress-only-connectors
+  namespace: pemo
+spec:
+  podSelector:
+    matchLabels:
+      pemo.io/role: runner
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: orchestrator
+      ports:
+        - protocol: TCP
+          port: 9000
+    - to:
+        - podSelector:
+            matchLabels:
+              app: connector-gitlab
+        - podSelector:
+            matchLabels:
+              app: connector-llm
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Scheduled trigger CronJob for llm-docs (0 2 * * *, docs/contracts/llm-docs.md).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pemo-trigger-llm-docs
+  namespace: pemo
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 600
+      template:
+        metadata:
+          labels:
+            pemo.io/role: trigger
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          containers:
+            - name: trigger
+              image: pemo/runner-llm-docs:dev
+              args: ["--mode=trigger"]
+              env:
+                - name: PEMO_ORCHESTRATOR_URL
+                  value: http://orchestrator:9000
+                - name: PEMO_CONNECTOR_GITLAB_URL
+                  value: http://connector-gitlab:8080
+              securityContext:
+                runAsNonRoot: true
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi

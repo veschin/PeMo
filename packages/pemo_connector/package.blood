@@ -1,0 +1,15 @@
+Package {
+    name: "pemo_connector"
+    version: "0.1.0"
+    entry: "pemo_connector.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pemo_core", source: .Path { path: "../pemo_core" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "pemo_mocks", source: .Path { path: "../pemo_mocks" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

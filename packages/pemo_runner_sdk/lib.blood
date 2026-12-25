@@ -1,0 +1,130 @@
+namespace pemo_runner_sdk
+
+/// Job execution context handed to recipes by the Orchestrator HTTP API.
+@derive(std.Json, Eq, Show)
+pub struct RunnerJobContext {
+    pub job_id: str
+    pub runner_id: str
+    pub recipe: str
+    pub target: pemo_core.TargetSpec
+    pub input_version: str
+    pub auto_merge: bool
+    pub budget: pemo_core.Budget
+    pub usage: pemo_core.Usage
+    pub steps: Vec<pemo_core.StepRecord>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LlmCompletion {
+    pub content: str
+    pub reasoning_content: str
+    pub total_tokens: u64
+    pub cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PublishOutcome {
+    pub branch: str
+    pub commit_id: str
+    pub mr_iid: u64
+    pub mr_url: str
+    pub merged: bool
+}
+
+/// Sealed verification proof (FR-R-13, FR-BLD-03):
+/// `priv proof_hash` makes it a compile-time error (`privacy_violation`) for any recipe
+/// to construct `VerifiedDocsPlan` without calling `verify_docs_plan(...)`.
+@derive(Eq, Show)
+pub struct VerifiedDocsPlan {
+    pub patch: pemo_core.DocsPatch
+    pub actions: Vec<pemo_core.CommitAction>
+    priv proof_hash: str
+}
+
+pub fn VerifiedDocsPlan.proof(p: VerifiedDocsPlan) -> str {
+    p.proof_hash.clone()
+}
+
+/// Pure Orchestrator effect service — recipes never touch PostgreSQL directly (FR-O-05, FR-R-10).
+pub service OrchestratorSvc {
+    fn get_context() -> RunnerJobContext fails { pemo_core.PemoError }
+    fn heartbeat() -> () fails { pemo_core.PemoError }
+    fn save_step(
+        step_name: str,
+        step_order: u64,
+        input_hash: str,
+        status: str,
+        output_json: str,
+        tokens_used: u64,
+        cost_usd: f64,
+    ) -> pemo_core.StepRecord fails { pemo_core.PemoError }
+    fn complete(terminal_status: str) -> () fails { pemo_core.PemoError }
+    fn fail_job(error_code: str, error_message: str, retryable: bool) -> () fails { pemo_core.PemoError }
+}
+
+/// Pure GitLab Connector effect service:
+/// exposes ONLY read (`get_delta`) and verification-gated batch publish (`publish_verified`).
+/// Raw unverified commit/MR/merge methods are NOT exposed to recipes (FR-R-13, FR-BLD-03).
+pub service GitLabSvc {
+    fn get_delta(project_id: u64, ref_name: str, since: str, paths: str, exclude: str, existing: str) -> pemo_core.DeltaResponse fails { pemo_core.PemoError }
+    fn publish_verified(ctx: RunnerJobContext, source_version: str, plan: VerifiedDocsPlan) -> PublishOutcome fails { pemo_core.PemoError }
+}
+
+/// Pure LLM Proxy Connector effect service (FR-L-01..FR-L-04).
+pub service LlmSvc {
+    fn chat(system_prompt: str, user_prompt: str, reasoning_effort: str) -> LlmCompletion fails { pemo_core.PemoError }
+}
+
+/// Verification gate service (runs workspace materialization + optional repository check command).
+pub service VerifySvc {
+    fn run_repo_docs_check(patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError }
+}
+
+/// ONLY constructor for `VerifiedDocsPlan`: enforces scope (`docs/llm/**`), portable Markdown check,
+/// and repository verification command (`scripts/check_docs.py` when present) BEFORE any mutation.
+pub fn verify_docs_plan(
+    patch: pemo_core.DocsPatch,
+    repo_files: Vec<pemo_core.DeltaFile>,
+    existing: Vec<pemo_core.ExistingFile>,
+) -> VerifiedDocsPlan needs { VerifySvc } fails { pemo_core.PemoError } {
+    pemo_core.validate_docs_patch(patch)?
+    VerifySvc.run_repo_docs_check(patch, repo_files)?
+
+    let existing_paths: Vec<str> = []
+    for ef in existing {
+        existing_paths.push(ef.path.clone())
+    }
+    let actions: Vec<pemo_core.CommitAction> = []
+    for f in patch.files {
+        let act = if existing_paths.contains(f.path) { "update" } else { "create" }
+        actions.push(pemo_core.CommitAction {
+            action: act
+            file_path: f.path.clone()
+            content: f.content.clone()
+        })
+    }
+    let proof_hash = pemo_core.sha256_hex("verified:${std.json.encode(patch)}")
+    VerifiedDocsPlan {
+        patch: patch.clone()
+        actions
+        proof_hash
+    }
+}
+
+/// Durable step lookup: returns saved output if step already completed with same input_hash;
+/// fails `step_input_mismatch` if input_hash changed on an already-completed step (FR-R-03).
+pub fn find_completed_step(
+    steps: Vec<pemo_core.StepRecord>,
+    step_name: str,
+    input_hash: str,
+) -> Option<str> fails { pemo_core.PemoError } {
+    for st in steps {
+        if st.step_name == step_name && st.status == "completed" {
+            if st.input_hash != input_hash {
+                fail pemo_core.PemoError.make(409, "step_input_mismatch", "saved step $step_name input_hash mismatch")
+            }
+            return .Some(st.output_json.clone())
+        }
+    }
+    .None
+}

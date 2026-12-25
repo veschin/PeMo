@@ -1,0 +1,199 @@
+namespace pemo_recipe_llm_docs
+
+pub const DEFAULT_SOURCE_PATHS: str = "src/**,scripts/**,internal/**,lib/**,README.md"
+pub const DEFAULT_OUTPUT_PATHS: str = "docs/llm/**"
+
+@derive(std.Json, Eq, Show)
+pub struct LlmDocsRunSummary {
+    pub status: str
+    pub source_version: str
+    pub mr_iid: u64 = 0
+    pub merged: bool = false
+    pub tokens_used: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+struct AnalyzeOutput {
+    base_sha: str
+    source_version: str
+    files: Vec<pemo_core.DeltaFile>
+    existing: Vec<pemo_core.ExistingFile>
+}
+
+@derive(std.Json, Eq, Show)
+struct GenerateOutput {
+    patch: pemo_core.DocsPatch
+    tokens_used: u64
+    cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+struct VerifyOutput {
+    proof: str
+    file_count: u64
+}
+
+fn build_real_source_prompt(ctx: pemo_runner_sdk.RunnerJobContext, analyzed: AnalyzeOutput) -> str {
+    let prompt = "Update documentation under docs/llm/ for service ${ctx.target.service} (language: ${ctx.target.language}).\n"
+    prompt.push("Return strict JSON matching {\"files\":[{\"path\":\"docs/llm/...\",\"content\":\"...\"}],\"summary\":\"...\"}.\n")
+    prompt.push("Only modify files under docs/llm/. Changed source files:\n")
+    for f in analyzed.files {
+        prompt.push("\n--- FILE: ${f.path} (${f.change_kind}) ---\n")
+        prompt.push(f.content)
+        prompt.push("\n")
+    }
+    if !analyzed.existing.is_empty() {
+        prompt.push("\nExisting docs/llm files:\n")
+        for ef in analyzed.existing {
+            prompt.push("\n--- EXISTING: ${ef.path} ---\n")
+            prompt.push(ef.content)
+            prompt.push("\n")
+        }
+    }
+    prompt
+}
+
+/// Pure, isolated llm-docs recipe (`caps: []`!).
+/// Steps: analyze -> generate -> verify -> publish.
+/// - Zero per-file reads (1 batch get_delta).
+/// - Real source content in prompt (zero fixture markers).
+/// - Unbypassable compile-time verification gate (`VerifiedDocsPlan`) before publish (`FR-R-13`).
+/// - Durable resume: completed steps with matching input_hash are not replayed.
+pub fn execute(
+    source_paths: str = DEFAULT_SOURCE_PATHS,
+    output_paths: str = DEFAULT_OUTPUT_PATHS,
+    since_version: str = "",
+) -> LlmDocsRunSummary needs {
+    pemo_runner_sdk.OrchestratorSvc,
+    pemo_runner_sdk.GitLabSvc,
+    pemo_runner_sdk.LlmSvc,
+    pemo_runner_sdk.VerifySvc,
+} fails { pemo_core.PemoError } {
+    let ctx = pemo_runner_sdk.OrchestratorSvc.get_context()?
+    pemo_runner_sdk.OrchestratorSvc.heartbeat()?
+
+    // Step 1: analyze (1 batch get_delta, 0 get_file).
+    let analyze_in_hash = pemo_core.sha256_hex("analyze:${ctx.target.project_id}:${ctx.input_version}:$since_version")
+    let analyzed = if pemo_runner_sdk.find_completed_step(ctx.steps, "analyze", analyze_in_hash)? is .Some(saved) {
+        try { std.json.decode<AnalyzeOutput>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid saved analyze step")
+        }
+    } else {
+        let delta = pemo_runner_sdk.GitLabSvc.get_delta(
+            ctx.target.project_id,
+            "main",
+            since_version,
+            source_paths,
+            output_paths,
+            output_paths,
+        )?
+        let out = AnalyzeOutput {
+            base_sha: delta.base_sha
+            source_version: delta.source_version
+            files: delta.files
+            existing: delta.existing
+        }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step(
+            "analyze",
+            1,
+            analyze_in_hash,
+            "completed",
+            std.json.encode(out),
+            0,
+            0.0,
+        )?
+        out
+    }
+
+    // Unchanged source -> no-op (0 LLM calls, 0 MRs; FR-R-08).
+    if analyzed.files.is_empty() {
+        pemo_runner_sdk.OrchestratorSvc.complete("noop")?
+        return LlmDocsRunSummary {
+            status: "noop"
+            source_version: analyzed.source_version
+        }
+    }
+
+    // Step 2: generate (real source content in prompt, zero fixture markers; FR-RW-04).
+    let gen_in_hash = pemo_core.sha256_hex("generate:${analyzed.source_version}:${analyzed.base_sha}")
+    let generated = if pemo_runner_sdk.find_completed_step(ctx.steps, "generate", gen_in_hash)? is .Some(saved) {
+        try { std.json.decode<GenerateOutput>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid saved generate step")
+        }
+    } else {
+        let prompt = build_real_source_prompt(ctx, analyzed)
+        let completion = pemo_runner_sdk.LlmSvc.chat(
+            "You are a concise technical documentation generator. Emit valid JSON only.",
+            prompt,
+            "low",
+        )?
+        let patch = try { std.json.decode<pemo_core.DocsPatch>(completion.content)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "LLM did not return valid DocsPatch JSON")
+        }
+        let out = GenerateOutput {
+            patch
+            tokens_used: completion.total_tokens
+            cost_usd: completion.cost_usd
+        }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step(
+            "generate",
+            2,
+            gen_in_hash,
+            "completed",
+            std.json.encode(out),
+            completion.total_tokens,
+            completion.cost_usd,
+        )?
+        out
+    }
+
+    // Step 3: verify (unbypassable compile-time gate; produces sealed VerifiedDocsPlan).
+    let ver_in_hash = pemo_core.sha256_hex("verify:${std.json.encode(generated.patch)}")
+    let verified_plan = pemo_runner_sdk.verify_docs_plan(generated.patch, analyzed.files, analyzed.existing)?
+    if pemo_runner_sdk.find_completed_step(ctx.steps, "verify", ver_in_hash)? is .None {
+        let ver_out = VerifyOutput {
+            proof: verified_plan.proof()
+            file_count: verified_plan.actions.len()
+        }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step(
+            "verify",
+            3,
+            ver_in_hash,
+            "completed",
+            std.json.encode(ver_out),
+            0,
+            0.0,
+        )?
+    }
+
+    // Step 4: publish (requires sealed VerifiedDocsPlan; 1 batch commit, 1 MR, 1 merge if auto_merge).
+    let pub_in_hash = pemo_core.sha256_hex("publish:${analyzed.source_version}:${verified_plan.proof()}")
+    let pub_out = if pemo_runner_sdk.find_completed_step(ctx.steps, "publish", pub_in_hash)? is .Some(saved) {
+        try { std.json.decode<pemo_runner_sdk.PublishOutcome>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid saved publish step")
+        }
+    } else {
+        let outcome = pemo_runner_sdk.GitLabSvc.publish_verified(ctx, analyzed.source_version, verified_plan)?
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step(
+            "publish",
+            4,
+            pub_in_hash,
+            "completed",
+            std.json.encode(outcome),
+            0,
+            0.0,
+        )?
+        outcome
+    }
+
+    let final_status = if pub_out.merged { "completed" } else { "awaiting_review" }
+    pemo_runner_sdk.OrchestratorSvc.complete(final_status)?
+
+    LlmDocsRunSummary {
+        status: final_status
+        source_version: analyzed.source_version
+        mr_iid: pub_out.mr_iid
+        merged: pub_out.merged
+        tokens_used: generated.tokens_used
+    }
+}

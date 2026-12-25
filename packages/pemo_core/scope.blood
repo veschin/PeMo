@@ -1,0 +1,68 @@
+namespace pemo_core
+
+/// Rejects path traversal, absolute paths, and paths outside allowed_prefix.
+pub fn validate_scoped_path(path: str, allowed_prefix: str) -> () fails { PemoError } {
+    if path.is_empty() {
+        fail PemoError.make(422, "docs_only_violated", "empty output path")
+    }
+    if path.starts_with("/") || path.contains("\\") || path.contains("\0") {
+        fail PemoError.make(422, "docs_only_violated", "path escape rejected: $path")
+    }
+    let segs = path.split("/")
+    for seg in segs {
+        if seg == ".." || seg == "." || seg.is_empty() {
+            fail PemoError.make(422, "docs_only_violated", "path traversal rejected: $path")
+        }
+    }
+    if !path.starts_with(allowed_prefix) {
+        fail PemoError.make(422, "docs_only_violated", "path outside allowed scope ($allowed_prefix): $path")
+    }
+}
+
+/// Portable built-in docs_check (docs/contracts/llm-docs.md):
+/// every file under docs/llm/, non-empty Markdown with heading and non-tiny body.
+pub fn validate_docs_patch(patch: DocsPatch) -> () fails { PemoError } {
+    if patch.files.is_empty() {
+        fail PemoError.make(422, "docs_check_failed", "docs patch contains no files")
+    }
+    for f in patch.files {
+        validate_scoped_path(f.path, "docs/llm/")?
+        let trimmed = f.content.trim()
+        if trimmed.len() < 20 || !trimmed.starts_with("#") {
+            fail PemoError.make(422, "docs_check_failed", "docs file must be non-trivial markdown with heading: ${f.path}")
+        }
+    }
+}
+
+/// Match simple glob pattern (`src/**`, `docs/llm/**`, `README.md`).
+pub fn match_path_glob(path: str, pattern: str) -> bool {
+    let p = pattern.trim()
+    if p.is_empty() { return false }
+    if p == "**" || p == "*" { return true }
+    if p.ends_with("/**") {
+        let prefix = p[0..(p.len() - 2)]
+        return path.starts_with(prefix)
+    }
+    if p.ends_with("/*") {
+        let prefix = p[0..(p.len() - 1)]
+        return path.starts_with(prefix)
+    }
+    path == p
+}
+
+pub fn match_any_glob(path: str, csv_globs: str) -> bool {
+    if csv_globs.trim().is_empty() { return false }
+    let pats = csv_globs.split(",")
+    for pat in pats {
+        if match_path_glob(path, pat) { return true }
+    }
+    false
+}
+
+pub fn short_hex8(hex: str) -> str {
+    if hex.len() >= 8 {
+        hex[0..8].clone()
+    } else {
+        hex.clone()
+    }
+}

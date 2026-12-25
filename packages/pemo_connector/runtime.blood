@@ -1,0 +1,528 @@
+namespace pemo_connector
+
+pub const MAX_SNAPSHOT_BYTES: u64 = 4194304
+
+@derive(Eq, Show)
+pub enum ActionGate {
+    Proceed,
+    PendingReconcile,
+    Replay { external_id: str, response_json: str },
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CommitResult {
+    pub id: str
+    pub branch: str
+    pub actions: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MrResult {
+    pub id: u64
+    pub iid: u64
+    pub web_url: str
+    pub state: str
+    pub source_branch: str
+    pub target_branch: str
+    pub sha: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MergeResult {
+    pub state: str
+    pub merged_at: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LlmResult {
+    pub content: str
+    pub reasoning_content: str
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+    pub cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+struct RawLlmMsg {
+    role: str
+    content: str
+}
+
+@derive(std.Json, Eq, Show)
+struct RawLlmKwargs {
+    reasoning_effort: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct RawLlmReq {
+    model: str
+    messages: Vec<RawLlmMsg>
+    chat_template_kwargs: RawLlmKwargs = RawLlmKwargs {}
+}
+
+@derive(std.Json, Eq, Show)
+struct RawLlmChoiceMsg {
+    role: str
+    content: str
+    reasoning_content: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct RawLlmChoice {
+    index: u64
+    message: RawLlmChoiceMsg
+}
+
+@derive(std.Json, Eq, Show)
+struct RawLlmUsage {
+    prompt_tokens: u64
+    completion_tokens: u64
+    total_tokens: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct RawLlmResp {
+    choices: Vec<RawLlmChoice>
+    usage: RawLlmUsage
+}
+
+@derive(std.Json, Eq, Show)
+struct RawCommitReq {
+    branch: str
+    start_branch: str
+    commit_message: str
+    actions: Vec<pemo_core.CommitAction>
+}
+
+@derive(std.Json, Eq, Show)
+struct RawMrReq {
+    source_branch: str
+    target_branch: str
+    title: str
+    description: str
+}
+
+/// Enforces runner permission by target and operation (FR-C-08).
+pub fn enforce_permission(claims: pemo_core.JobClaims, project_id: u64, operation: str) -> () fails { pemo_core.PemoError } {
+    if claims.target.project_id != project_id {
+        fail pemo_core.PemoError.make(403, "permission_denied", "runner token target project_id ${claims.target.project_id} cannot access project $project_id")
+    }
+    if operation != "get_source_version"
+        && operation != "get_snapshot"
+        && operation != "get_delta"
+        && operation != "create_commit"
+        && operation != "create_merge_request"
+        && operation != "merge_merge_request"
+        && operation != "chat_completions"
+    {
+        fail pemo_core.PemoError.make(403, "permission_denied", "operation not permitted: $operation")
+    }
+}
+
+/// Begins an idempotent audited mutation in PostgreSQL `core.actions` (FR-C-06, FR-C-07).
+pub fn begin_action(
+    mut conn: pg.Conn,
+    key: pemo_core.IdempotencyKey,
+    job_id: str,
+    connector: str,
+    operation: str,
+    target_key: str,
+    input_hash: str,
+) -> ActionGate needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let ins = try {
+        conn.query(
+            "INSERT INTO core.actions (idempotency_key, job_id, connector, operation, target_key, input_hash, status) VALUES ($1, $2, $3, $4, $5, $6, 'pending') ON CONFLICT (idempotency_key) DO NOTHING RETURNING idempotency_key",
+            [
+                pg.Param.text(key.value)
+                pg.Param.text(job_id)
+                pg.Param.text(connector)
+                pg.Param.text(operation)
+                pg.Param.text(target_key)
+                pg.Param.text(input_hash)
+            ],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_fail(e) }
+    if !ins.rows.is_empty() {
+        return .Proceed
+    }
+
+    let ex = try {
+        conn.query(
+            "SELECT input_hash, status, COALESCE(external_id, ''), COALESCE(response_json::text, '{}') FROM core.actions WHERE idempotency_key = $1",
+            [pg.Param.text(key.value)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_fail(e) }
+    if ex.rows.is_empty() { return .Proceed }
+    let prev_hash = cell_str(ex.rows[0], 0)
+    let prev_status = cell_str(ex.rows[0], 1)
+    let prev_ext = cell_str(ex.rows[0], 2)
+    let prev_resp = cell_str(ex.rows[0], 3)
+    if prev_hash != input_hash {
+        fail pemo_core.PemoError.make(409, "idempotency_conflict", "idempotency key reused with different input")
+    }
+    if prev_status == "succeeded" {
+        return .Replay { external_id: prev_ext, response_json: prev_resp }
+    }
+    .PendingReconcile
+}
+
+pub fn complete_action(mut conn: pg.Conn, key: pemo_core.IdempotencyKey, external_id: str, response_json: str, duration_ms: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let dur_s = "$duration_ms"
+    let _ = try {
+        conn.exec(
+            "UPDATE core.actions SET status = 'succeeded', external_id = $2, response_json = $3::jsonb, duration_ms = $4::bigint, updated_at = NOW() WHERE idempotency_key = $1",
+            [pg.Param.text(key.value), pg.Param.text(external_id), pg.Param.text(response_json), pg.Param.text(dur_s)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_fail(e) }
+}
+
+pub fn fail_action(mut conn: pg.Conn, key: pemo_core.IdempotencyKey, error_code: str) -> () needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let _ = try {
+        conn.exec(
+            "UPDATE core.actions SET status = 'failed', error_code = $2, updated_at = NOW() WHERE idempotency_key = $1",
+            [pg.Param.text(key.value), pg.Param.text(error_code)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_fail(e) }
+}
+
+/// Transport abstraction so connectors run identically against http.App (in-process mocks) and live HTTP.
+pub service UpstreamHttp {
+    fn send(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError }
+}
+
+fn resp_body_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone()
+        .Bytes(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Empty => ""
+        _ => ""
+    }
+}
+
+/// Loopback layer routing directly to an in-process `http.App` (e.g. `pemo_mocks.MockApp`).
+pub layer UpstreamHttp.FromApp: UpstreamHttp needs { http.App } {
+    fn send(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let hdrs = "Host: $host\r\n"
+        if !auth_token.is_empty() {
+            hdrs.push("Authorization: Bearer $auth_token\r\n")
+        }
+        if !idem_key.is_empty() {
+            hdrs.push("X-Idempotency-Key: $idem_key\r\n")
+        }
+        let r = http.call(method, target, hdrs, body)
+        (r.status, resp_body_text(r))
+    }
+}
+
+pub fn join_upstream_url(base_url: str, target: str) -> str {
+    let base = if base_url.ends_with("/") { base_url[0..(base_url.len() - 1)].clone() } else { base_url.clone() }
+    if base.ends_with("/v1") && target.starts_with("/v1/") {
+        return "$base${target[3..target.len()]}"
+    }
+    "$base$target"
+}
+
+/// Live HTTP client layer using `http.ClientFetch`.
+/// Does NOT send a conflicting manual `Host` header (which `pkg/http` forbids);
+/// when calling loopback (`127.0.0.1` / `localhost`), sets `X-Mock-Host` for virtual-host mocks.
+pub layer UpstreamHttp.FromBaseUrl(base_url: str): UpstreamHttp needs { http.Client } {
+    fn send(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let url = join_upstream_url(base_url, target)
+        let req = http.ClientRequest.new(method, url)
+        let req = if !host.is_empty() && (base_url.contains("127.0.0.1") || base_url.contains("localhost")) {
+            try { req.with_header("X-Mock-Host", host)? } catch {
+                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid X-Mock-Host header")
+            }
+        } else { req }
+        let req = if !auth_token.is_empty() {
+            try { req.with_header("Authorization", "Bearer $auth_token")? } catch {
+                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid auth header")
+            }
+        } else { req }
+        let req = if !idem_key.is_empty() {
+            try { req.with_header("X-Idempotency-Key", idem_key)? } catch {
+                _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid idempotency header")
+            }
+        } else { req }
+        let req = if !body.is_empty() {
+            req.with_json_body(body)
+        } else { req }
+        let resp = try { http.Client.execute(req)? } catch {
+            e => fail pemo_core.PemoError.make(503, "upstream_unreachable", "upstream HTTP call failed: $e", true, 1000)
+        }
+        (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+    }
+}
+
+fn is_retryable_status(st: u16) -> bool {
+    st == 429 || st == 500 || st == 502 || st == 503 || st == 504
+}
+
+fn send_with_backoff(host: str, method: http.Method, target: str, token: str, idem_key: str, body: str, max_attempts: u64 = 3) -> (u16, str) needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let attempt: u64 = 0
+    while attempt < max_attempts {
+        attempt += 1
+        let (st, txt) = UpstreamHttp.send(host, method, target, token, idem_key, body)?
+        if is_retryable_status(st) && attempt < max_attempts {
+            continue
+        }
+        return (st, txt)
+    }
+    fail pemo_core.PemoError.make(503, "upstream_unavailable", "upstream retries exhausted", true, 1000)
+}
+
+fn enc_q(v: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, v, .Component)
+    out
+}
+
+/// Task 27: Git-native source_version (1 metadata call, 0 get_file calls).
+pub fn gitlab_get_source_version(token: str, project_id: u64, ref_name: str, paths: str, exclude: str) -> pemo_core.SourceVersionResponse needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let target = "/api/v4/projects/$project_id/repository/source_version?ref=${enc_q(ref_name)}&paths=${enc_q(paths)}&exclude=${enc_q(exclude)}"
+    let (st, body) = send_with_backoff("mock-gitlab", .Get, target, token, "", "")?
+    if st == 404 { fail pemo_core.PemoError.make(404, "not_found", "project or ref not found") }
+    if st == 401 || st == 403 { fail pemo_core.PemoError.make(st, "upstream_auth_failed", "GitLab auth rejected") }
+    if st != 200 { fail pemo_core.PemoError.make(st, "upstream_error", body, st >= 500 || st == 429, 1000) }
+    try { std.json.decode<pemo_core.SourceVersionResponse>(body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid source_version JSON")
+    }
+}
+
+/// Task 27: Batch snapshot with size cap and path-safety validation.
+pub fn gitlab_get_snapshot(token: str, project_id: u64, ref_name: str, paths: str, exclude: str, max_bytes: u64 = MAX_SNAPSHOT_BYTES) -> pemo_core.SnapshotResponse needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let target = "/api/v4/projects/$project_id/repository/snapshot?ref=${enc_q(ref_name)}&paths=${enc_q(paths)}&exclude=${enc_q(exclude)}"
+    let (st, body) = send_with_backoff("mock-gitlab", .Get, target, token, "", "")?
+    if st != 200 { fail pemo_core.PemoError.make(st, "upstream_error", body, st >= 500 || st == 429, 1000) }
+    if body.len() > max_bytes {
+        fail pemo_core.PemoError.make(422, "snapshot_limit_exceeded", "snapshot exceeds max bytes ($max_bytes)")
+    }
+    let snap = try { std.json.decode<pemo_core.SnapshotResponse>(body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid snapshot JSON")
+    }
+    if snap.base_sha.is_empty() {
+        fail pemo_core.PemoError.make(502, "upstream_response_invalid", "snapshot missing base_sha")
+    }
+    let seen: Vec<str> = []
+    for f in snap.files {
+        if f.path.contains("..") || f.path.starts_with("/") || seen.contains(f.path) {
+            fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid or duplicate snapshot path: ${f.path}")
+        }
+        seen.push(f.path.clone())
+    }
+    snap
+}
+
+/// Task 27: Batch delta carrying actual changed source files and existing output context in 1 call.
+pub fn gitlab_get_delta(token: str, project_id: u64, ref_name: str, since: str, paths: str, exclude: str, existing: str, max_bytes: u64 = MAX_SNAPSHOT_BYTES) -> pemo_core.DeltaResponse needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let target = "/api/v4/projects/$project_id/repository/delta?ref=${enc_q(ref_name)}&since=${enc_q(since)}&paths=${enc_q(paths)}&exclude=${enc_q(exclude)}&existing=${enc_q(existing)}"
+    let (st, body) = send_with_backoff("mock-gitlab", .Get, target, token, "", "")?
+    if st != 200 { fail pemo_core.PemoError.make(st, "upstream_error", body, st >= 500 || st == 429, 1000) }
+    if body.len() > max_bytes {
+        fail pemo_core.PemoError.make(422, "snapshot_limit_exceeded", "delta exceeds max bytes ($max_bytes)")
+    }
+    let delta = try { std.json.decode<pemo_core.DeltaResponse>(body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid delta JSON")
+    }
+    if delta.base_sha.is_empty() || delta.source_version.is_empty() {
+        fail pemo_core.PemoError.make(502, "upstream_response_invalid", "delta missing base_sha or source_version")
+    }
+    let seen: Vec<str> = []
+    for f in delta.files {
+        if f.path.contains("..") || f.path.starts_with("/") || seen.contains(f.path) {
+            fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid or duplicate delta path: ${f.path}")
+        }
+        seen.push(f.path.clone())
+    }
+    delta
+}
+
+/// Audited, permission-checked, idempotent batch commit (FR-C-06, FR-C-08, FR-RW-05).
+pub fn gitlab_create_commit(
+    mut conn: pg.Conn,
+    claims: pemo_core.JobClaims,
+    token: str,
+    key: pemo_core.IdempotencyKey,
+    project_id: u64,
+    branch: str,
+    start_branch: str,
+    commit_message: str,
+    actions: Vec<pemo_core.CommitAction>,
+) -> CommitResult needs { std.sys.Net, std.sys.Poll, UpstreamHttp } fails { pemo_core.PemoError } {
+    enforce_permission(claims, project_id, "create_commit")?
+    let payload = std.json.encode(RawCommitReq {
+        branch: branch.clone()
+        start_branch: start_branch.clone()
+        commit_message: commit_message.clone()
+        actions: actions.clone()
+    })
+    let in_hash = pemo_core.sha256_hex(payload)
+    match begin_action(mut conn, key, claims.job_id, "gitlab", "create_commit", claims.target.key, in_hash)? {
+        .Replay { response_json, .. } => {
+            return try { std.json.decode<CommitResult>(response_json)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_action", "corrupt replay JSON")
+            }
+        }
+        .Proceed | .PendingReconcile => ()
+    }
+    let (st, resp_body) = send_with_backoff("mock-gitlab", .Post, "/api/v4/projects/$project_id/repository/commits", token, key.value, payload)?
+    if st != 201 && st != 200 {
+        fail_action(mut conn, key, "gitlab_commit_failed")?
+        fail pemo_core.PemoError.make(st, "gitlab_commit_failed", resp_body, st >= 500 || st == 429, 1000)
+    }
+    let res = try { std.json.decode<CommitResult>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid commit response")
+    }
+    complete_action(mut conn, key, res.id, resp_body, 1)?
+    res
+}
+
+/// Audited, permission-checked, idempotent MR creation with crash reconciliation (FR-C-06, FR-C-07).
+pub fn gitlab_create_merge_request(
+    mut conn: pg.Conn,
+    claims: pemo_core.JobClaims,
+    token: str,
+    key: pemo_core.IdempotencyKey,
+    project_id: u64,
+    source_branch: str,
+    target_branch: str,
+    title: str,
+    description: str,
+) -> MrResult needs { std.sys.Net, std.sys.Poll, UpstreamHttp } fails { pemo_core.PemoError } {
+    enforce_permission(claims, project_id, "create_merge_request")?
+    let payload = std.json.encode(RawMrReq {
+        source_branch: source_branch.clone()
+        target_branch: target_branch.clone()
+        title: title.clone()
+        description: description.clone()
+    })
+    let in_hash = pemo_core.sha256_hex(payload)
+    let gate = begin_action(mut conn, key, claims.job_id, "gitlab", "create_merge_request", claims.target.key, in_hash)?
+    match gate {
+        .Replay { response_json, .. } => {
+            return try { std.json.decode<MrResult>(response_json)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_action", "corrupt MR replay JSON")
+            }
+        }
+        .PendingReconcile => {
+            // Crash reconciliation (FR-C-07): look up deterministic existing open MR by source_branch before creating!
+            let (lst_st, lst_body) = send_with_backoff("mock-gitlab", .Get, "/api/v4/projects/$project_id/merge_requests?state=opened", token, "", "")?
+            if lst_st != 200 {
+                fail pemo_core.PemoError.make(502, "reconciliation_failed", "failed to list open MRs during reconciliation", true, 1000)
+            }
+            let mrs = try { std.json.decode<Vec<MrResult>>(lst_body)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid MR list JSON during reconciliation")
+            }
+            for mr in mrs {
+                if mr.source_branch == source_branch {
+                    let enc = std.json.encode(mr)
+                    complete_action(mut conn, key, "${mr.iid}", enc, 1)?
+                    return mr.clone()
+                }
+            }
+        }
+        .Proceed => ()
+    }
+    let (st, resp_body) = send_with_backoff("mock-gitlab", .Post, "/api/v4/projects/$project_id/merge_requests", token, key.value, payload)?
+    if st != 201 && st != 200 {
+        fail_action(mut conn, key, "gitlab_mr_failed")?
+        fail pemo_core.PemoError.make(st, "gitlab_mr_failed", resp_body, st >= 500 || st == 429, 1000)
+    }
+    let res = try { std.json.decode<MrResult>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid MR response")
+    }
+    complete_action(mut conn, key, "${res.iid}", resp_body, 1)?
+    res
+}
+
+/// Audited, permission-checked, idempotent MR merge (FR-C-06, FR-RW-05).
+pub fn gitlab_merge_mr(
+    mut conn: pg.Conn,
+    claims: pemo_core.JobClaims,
+    token: str,
+    key: pemo_core.IdempotencyKey,
+    project_id: u64,
+    iid: u64,
+) -> MergeResult needs { std.sys.Net, std.sys.Poll, UpstreamHttp } fails { pemo_core.PemoError } {
+    enforce_permission(claims, project_id, "merge_merge_request")?
+    let in_hash = pemo_core.sha256_hex("merge:$project_id:$iid")
+    match begin_action(mut conn, key, claims.job_id, "gitlab", "merge_merge_request", claims.target.key, in_hash)? {
+        .Replay { response_json, .. } => {
+            return try { std.json.decode<MergeResult>(response_json)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_action", "corrupt merge replay JSON")
+            }
+        }
+        .Proceed | .PendingReconcile => ()
+    }
+    let (st, resp_body) = send_with_backoff("mock-gitlab", .Put, "/api/v4/projects/$project_id/merge_requests/$iid/merge", token, key.value, "{}")?
+    if st != 200 {
+        fail_action(mut conn, key, "gitlab_merge_failed")?
+        fail pemo_core.PemoError.make(st, "gitlab_merge_failed", resp_body, st >= 500 || st == 429, 1000)
+    }
+    let res = try { std.json.decode<MergeResult>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid merge response")
+    }
+    complete_action(mut conn, key, "$iid", resp_body, 1)?
+    res
+}
+
+/// LLM Proxy connector (FR-L-01..FR-L-04, FR-ZAI-02): enforces API key, effort validation, and job budget.
+pub fn llm_chat_completions(
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    reasoning_effort: str,
+    budget: pemo_core.Budget,
+    used_tokens: u64,
+    used_cost: f64,
+) -> LlmResult needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    if api_key.trim().is_empty() {
+        fail pemo_core.PemoError.make(401, "provider_auth_missing", "LLM provider API key is missing")
+    }
+    if reasoning_effort == "medium" {
+        fail pemo_core.PemoError.make(400, "invalid_reasoning_effort", "reasoning_effort must be one of low, high, xhigh, off")
+    }
+    if used_tokens >= budget.max_tokens || used_cost >= budget.max_cost_usd {
+        fail pemo_core.PemoError.make(422, "budget_exceeded", "job LLM budget already exhausted")
+    }
+    let req_body = std.json.encode(RawLlmReq {
+        model: model.clone()
+        messages: [
+            RawLlmMsg { role: "system", content: system_prompt.clone() }
+            RawLlmMsg { role: "user", content: user_prompt.clone() }
+        ]
+        chat_template_kwargs: RawLlmKwargs { reasoning_effort: reasoning_effort.clone() }
+    })
+    let (st, resp_body) = send_with_backoff("mock-llm", .Post, "/v1/chat/completions", api_key, "", req_body, 1)?
+    if st != 200 {
+        fail pemo_core.PemoError.make(st, "llm_provider_error", resp_body, st == 429 || st >= 500, 1000)
+    }
+    let decoded = try { std.json.decode<RawLlmResp>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "malformed LLM completion JSON")
+    }
+    if decoded.choices.is_empty() {
+        fail pemo_core.PemoError.make(502, "llm_response_invalid", "LLM returned empty choices")
+    }
+    let cost = decoded.usage.total_tokens.to_f64() * 0.00001
+    if used_tokens + decoded.usage.total_tokens > budget.max_tokens || used_cost + cost > budget.max_cost_usd {
+        fail pemo_core.PemoError.make(422, "budget_exceeded", "LLM response exceeded job token/cost budget")
+    }
+    LlmResult {
+        content: decoded.choices[0].message.content.clone()
+        reasoning_content: decoded.choices[0].message.reasoning_content.clone()
+        prompt_tokens: decoded.usage.prompt_tokens
+        completion_tokens: decoded.usage.completion_tokens
+        total_tokens: decoded.usage.total_tokens
+        cost_usd: cost
+    }
+}
