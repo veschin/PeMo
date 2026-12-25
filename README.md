@@ -1,56 +1,156 @@
 # PeMo
 
-SDK for autonomous software engineering agents built on Blood, Kubernetes, and PostgreSQL.
+![Blood](https://img.shields.io/badge/language-Blood-2395d3?style=flat-square)
+![Kubernetes](https://img.shields.io/badge/runtime-Kubernetes-343a40?style=flat-square)
+![PostgreSQL](https://img.shields.io/badge/storage-PostgreSQL_16-343a40?style=flat-square)
+
+**Autonomous software engineering SDK.**  
+Write agent logic once. Run it in isolated sandboxes with typed boundaries and durable state.
+
+---
 
 ## Table of Contents
 
-- [1. Introduction to PeMo](#1-introduction-to-pemo)
-- [2. Use Cases](#2-use-cases)
-- [3. System Context](#3-system-context)
-- [4. Connector SDK](#4-connector-sdk)
-- [5. Runner SDK](#5-runner-sdk)
+1. [Introduction to PeMo](#1-introduction-to-pemo)
+2. [Use Cases](#2-use-cases)
+3. [System Context](#3-system-context)
+4. [Connector SDK](#4-connector-sdk)
+5. [Runner SDK](#5-runner-sdk)
+
+---
 
 ## 1. Introduction to PeMo
 
-PeMo is an SDK for building isolated, deterministic autonomous development agents from four primitives: an **Orchestrator**, **Connectors**, **Runners**, and **PostgreSQL**.
+PeMo builds deterministic coding agents from four small primitives.  
+Each primitive has one role and a strict boundary.
 
-- External systems are reachable only through Connectors; runners hold no external credentials or direct egress.
-- All LLM traffic routes through `connector-llm` with quotas, budgets, and audit.
-- Every task runs in a virtualized single-container Kubernetes Job (`Kata Containers` or `gVisor`, read-only rootfs, non-root).
-- PostgreSQL 16 is the single store for state, versioned facts, audit logs, and bounded artifacts.
+| Primitive | Stack | Owns | Does Not Own |
+| :--- | :--- | :--- | :--- |
+| **Orchestrator** | Blood | Scheduling and resumes | External secrets |
+| **Connectors** | Blood | External APIs and sync | Agent logic |
+| **Runners** | K8s Job | Recipe execution | Secrets or egress |
+| **PostgreSQL** | PG 16 | State, facts, audit | Business logic |
+
+> [!IMPORTANT]
+> **Single egress boundary.**  
+> Runners have no credentials and no direct internet access. Every external API and LLM call goes through a Connector.
+
+---
 
 ## 2. Use Cases
 
-| ID | Use Case | Scope |
-|---|---|---|
-| UC-1 | `llm-docs` | Refresh `docs/llm/**` from Git deltas across Python, Java, JS/TS, Rust, Go, Ruby; verify and auto-merge MR. |
-| UC-2 | Unit-test generator | Generate tests from changed source, verify (`pytest`, `javac`, or Gradle/JaCoCo/Checkstyle) + mutation check + bounded repair-loop, open MR. |
-| UC-3 | SVACE & Trivy (Java) | Process daily scanner findings, verify fix compilation, open one MR per vulnerability. |
-| UC-4 | Confluence to RAG | Reprocess changed Confluence pages into RAG embeddings; clean up archived pages. |
-| UC-5 | Jira backlog to MR | Execute scoped changes from Jira issues, verify, open MR, transition issue state. |
+PeMo runs repeatable engineering workflows with automated verification.
+
+| ID | Case | Input | Verification | Output |
+| :--- | :--- | :--- | :--- | :--- |
+| `UC-1` | **LLM Docs** | Git delta | Doc checks | Auto-merged MR |
+| `UC-2` | **Unit Tests** | Changed code | Tests + mutation | Verified MR |
+| `UC-3` | **Security Fixes** | Scanner report | Build check | One MR per CVE |
+| `UC-4` | **Docs to RAG** | Confluence delta | Index sync | Updated RAG store |
+| `UC-5` | **Backlog Tasks** | Jira issue | Scoped check | MR + issue update |
+
+<details>
+<summary>Stack & tooling matrix</summary>
+
+<br>
+
+| Case | Target | Languages | Tools / APIs |
+| :--- | :--- | :--- | :--- |
+| `UC-1` | `docs/llm/**` | Python, Java, JS/TS, Rust, Go, Ruby | GitLab API v4 |
+| `UC-2` | Test suite | Python, Java | `pytest`, `javac`, Gradle, JaCoCo, Checkstyle |
+| `UC-3` | Vulnerabilities | Java | SVACE, Trivy |
+| `UC-4` | Knowledge base | — | Confluence REST API |
+| `UC-5` | Backlog issues | — | Jira REST API, GitLab API v4 |
+
+</details>
+
+---
 
 ## 3. System Context
 
-![System Context](docs/diagrams/01-system-context.svg)
+The Orchestrator drives execution. Connectors own every external boundary.
+
+<p align="center">
+  <a href="docs/diagrams/01-system-context.svg">
+    <img src="docs/diagrams/01-system-context.svg" alt="PeMo System Context" width="100%">
+  </a>
+  <br>
+  <sub>Source: <a href="docs/diagrams/01-system-context.d2"><code>01-system-context.d2</code></a></sub>
+</p>
+
+> [!NOTE]
+> Each Runner starts as a single-container Kubernetes Job (`Kata Containers` or `gVisor`, non-root, read-only rootfs).  
+> PostgreSQL 16 is the single store for state, synced facts, audit logs, and artifacts.
+
+---
 
 ## 4. Connector SDK
 
-Provides the sole external boundary for PeMo:
+Describe an external system in YAML once. The SDK generates the typed client, auth checks, sync loop, and idempotency layer.
 
-- **Manifest codegen**: YAML manifest generates typed Blood clients, versioned PostgreSQL fact views, and JSON schemas; unkeyed mutations are rejected.
-- **Atomic sync**: scheduled fact ingestion commits upserts, missing markers, cursor, and run log in one PostgreSQL transaction with an empty-snapshot guard.
-- **Operation gateway**: verifies runner HS256 JWT and target/operation permissions before calling external APIs (including live GitLab REST API v4 and OpenAI-compatible LLM providers).
-- **Idempotency & reconciliation**: enforces `X-Idempotency-Key` replay/conflict semantics, reconciles pending actions after crashes, and bounds upstream concurrency with backoff.
+<p align="center">
+  <a href="docs/diagrams/02-connector-sdk-context.svg">
+    <img src="docs/diagrams/02-connector-sdk-context.svg" alt="Connector SDK Context" width="100%">
+  </a>
+  <br>
+  <sub>Source: <a href="docs/diagrams/02-connector-sdk-context.d2"><code>02-connector-sdk-context.d2</code></a></sub>
+</p>
 
-![Connector SDK Context](docs/diagrams/02-connector-sdk-context.svg)
+| Concern | Without SDK | With Connector SDK |
+| :--- | :--- | :--- |
+| **Clients & Views** | Manual HTTP & SQL glue | Generated from YAML manifest |
+| **Access Control** | Custom auth middleware | Runner HS256 JWT + scope check |
+| **Fact Sync** | Fragile cron scripts | Atomic PostgreSQL transactions |
+| **Crash Recovery** | Duplicate writes | `X-Idempotency-Key` + reconciliation |
+| **Rate Limits** | Ad-hoc retries | Bounded concurrency + backoff |
+
+> [!TIP]
+> GitLab REST API v4 and OpenAI-compatible LLM providers already run behind this contract.  
+> Adding another integration requires only a manifest and adapter logic.
+
+---
 
 ## 5. Runner SDK
 
-Executes typed recipes inside isolated single-container jobs:
+Write pure recipe logic. The SDK enforces isolation, checkpoints, budgets, and mandatory verification before publish.
 
-- **Compile-time isolation**: recipes declare `caps: []` in Blood and access only injected `OrchestratorSvc`, `GitLabSvc`, `LlmSvc`, and `VerifySvc` services.
-- **Verification gate**: publishing requires a sealed verification proof produced only after path-scope and local checks pass; unverified mutations cannot compile.
-- **Durable steps**: ordered steps (`analyze -> generate -> verify -> publish`) checkpoint atomically and resume by `input_hash` without replaying completed calls (with bounded repair rounds for `unit-tests`).
-- **Strict budgets & optional Pi**: single batch delta read, batch commit/MR/merge, structural loop protection, and optional Pi RPC subprocess via `connector-llm`.
+<p align="center">
+  <a href="docs/diagrams/03-runner-sdk-context.svg">
+    <img src="docs/diagrams/03-runner-sdk-context.svg" alt="Runner SDK Context" width="100%">
+  </a>
+  <br>
+  <sub>Source: <a href="docs/diagrams/03-runner-sdk-context.d2"><code>03-runner-sdk-context.d2</code></a></sub>
+</p>
 
-![Runner SDK Context](docs/diagrams/03-runner-sdk-context.svg)
+| Guarantee | Mechanism | Benefit |
+| :--- | :--- | :--- |
+| **Zero Secret Leak** | Blood `caps: []` + sandbox | Recipe cannot touch network or keys |
+| **Verified Publish** | Sealed verification proof | Unchecked code cannot open an MR |
+| **Durable Resume** | Checkpoints by `input_hash` | Restarts skip completed LLM calls |
+| **Cost Control** | Batch I/O + loop limits | Predictable token and API spend |
+
+### Step Lifecycle
+
+```text
+analyze  ──▶  generate  ──▶  verify  ──▶  publish
+                 ▲             │
+                 └─ repair ────┘
+```
+
+> [!NOTE]
+> Recipes talk to the outside world only through injected typed services.  
+> Optional Pi RPC runs inside the same sandbox and routes model traffic through `connector-llm`.
+
+<details>
+<summary>Injected runner services</summary>
+
+<br>
+
+| Service | Role |
+| :--- | :--- |
+| `OrchestratorSvc` | Report status and step checkpoints |
+| `GitLabSvc` | Batch reads, commits, MRs, and merges |
+| `LlmSvc` | Prompt execution via `connector-llm` |
+| `VerifySvc` | Local test, lint, and build checks |
+
+</details>
