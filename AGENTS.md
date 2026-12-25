@@ -185,6 +185,10 @@ Core invariants:
   permission checks, budgets, or idempotency to make a test pass.
 - Live-provider tests are gated by `PEMO_REAL_LLM=1`; credentials come from the
   environment or a secret store and never appear in logs or files.
+- Local macOS live-LLM runs load the DeepSeek key dynamically at runtime from
+  `~/.omp/agent/agent.db` (`auth_credentials`, `provider = 'deepseek'`) via
+  `python3 -B scripts/run_real_llm.py` (`PEMO_LLM_BASE_URL=https://api.deepseek.com/v1`,
+  `PEMO_LLM_MODEL=deepseek-flash`) without ever writing or committing the key to git.
 
 ## Reporting
 

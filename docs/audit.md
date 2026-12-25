@@ -20,7 +20,7 @@ PeMo (`TZ.md` §1–§14) is implemented in Blood `0.0.22` (`workspace.blood`) a
   - Observed latency: `dispatch_ms=409 ms` (budget `<= 5000 ms`), total 2-pod E2E `3285 ms`.
   - Verified live K8s Job & Pod specs: `runtimeClassName=pemo-sandbox`, `automountServiceAccountToken=false`, `containers=1`, `runAsNonRoot=true`, `readOnlyRootFilesystem=true`, `allowPrivilegeEscalation=false`, `capabilities.drop=["ALL"]`, `ttlSecondsAfterFinished=600`, writable `emptyDir /workspace` (`fsGroup=10001`), zero `PEMO_DATABASE_URL`/`PEMO_LLM_API_KEY`/`PEMO_GITLAB_TOKEN`.
   - Verified live traces (`status=completed`, `4` steps, `3` actions per job), exact mock metrics (`gitlab_get_file=0`, `gitlab_delta=2`, `gitlab_mrs=2`, `gitlab_merges=2`), hardened read-only dashboard (`401` unauth, `200` control JWT, `405` POST), and `POST /v1/jobs/{id}/cancel` deleting the K8s Job via `DELETE ?propagationPolicy=Background`, followed by clean cluster teardown.
-- **Secret-leak verification:** `git grep` across `packages/ deploy/ docs/ recipes/ manifests/ scripts/` = clean; live PostgreSQL scan across `core.jobs`, `core.job_steps`, `core.actions` = `0` leaked keys.
+- **Secret-leak verification:** full `git log --all -S` across entire history (exact 35-char key + 12-char prefix/suffix) = `0` hits; full working copy (`8530` files) = `0` hits; live PostgreSQL scan across all `10` tables (`327` rows in `core.*`, `facts.*`, `public.*`) = `0` leaked keys.
 - **Independent reviews (`research` subagents):**
   - Wave P0 reviewer (2 rejection rounds -> `VERDICT: ACCEPT`).
   - Wave P1–P5 & P3 overengineering/security auditor (1 rejection round -> `VERDICT: ACCEPT`).
@@ -49,9 +49,19 @@ PeMo (`TZ.md` §1–§14) is implemented in Blood `0.0.22` (`workspace.blood`) a
 | Live Compose language runner duration (6 images) | `178–259 ms` | `<= 2000 ms` cold start |
 | Live Compose total stack RAM (4 services + PG 16) | `28.7 MiB` | `<= 512 MiB` Compose cap |
 | Live Compose `orchestrator` / `mocks` / `connector` RAM | `0.78` / `0.50` / `1.28–2.82 MiB` | `<= 128` / `64` / `256 MiB` |
-| Live DeepSeek G34 / G35 tokens (`7dc67ea`) | `1214` / `763` | `<= 64000` per job |
+| Live DeepSeek G34 / G35 tokens (`84e8b04`; prior `7dc67ea`: `1214` / `763`) | `876` / `1292` (`3.06 s` / `4.13 s`) | `<= 40000` job / `<= 64000` TZ |
+| Live DeepSeek `FR-L-02` SSE & tool-calling via `connector-llm` (`84e8b04`) | `78–394` tok (`677–966 ms`, `0` leaks) | `<= 4096` req budget / `0` leaks |
 
-## Environment limits & recorded differences
+## Owner-approved environment decisions (recorded in `TZ.md` §15)
 
-1. **Local `k3d` RuntimeClass handler:** `deploy/k8s/pemo-stack.yaml` defines `RuntimeClass/pemo-sandbox` with `handler: kata` for production virtualized sandboxes; in local `k3d` (containerd without Kata hypervisor), acceptance recreated `RuntimeClass/pemo-sandbox` with `handler: runc` while keeping `runtimeClassName: pemo-sandbox` and full container hardening enforced on every runner Pod.
-2. **Live external LLM provider (`PEMO_REAL_LLM=1`):** In this post-`7dc67ea` closure session, no external provider API key (`PEMO_LLM_API_KEY`, `DEEPSEEK_API_KEY`, or `ZAI_API_KEY`) was set in the shell environment, so the `PEMO_REAL_LLM=1` tests remained gated/skipped per `FR-ZAI-01` (zero keys stored in repo, PG, or logs). The verified live DeepSeek `deepseek-flash` G34/G35 run from `7dc67ea` remains recorded above; re-running live against ZAI or DeepSeek requires only exporting `PEMO_REAL_LLM=1`, `PEMO_LLM_BASE_URL`, `PEMO_LLM_MODEL`, and `PEMO_LLM_API_KEY`.
+1. **Active live LLM provider (`FR-ZAI-01`):** Owner officially approved DeepSeek (`https://api.deepseek.com/v1`, `deepseek-flash`) as the active real provider alongside ZAI (`glm-5.3-flash`). Verified fresh post-`84e8b04` live `PEMO_REAL_LLM=1` run via `python3 -B scripts/run_real_llm.py` (reads `deepseek` key dynamically into child process memory from `~/.omp/agent/agent.db`, zero keys in git/PG/logs):
+   - Smoke (`/models` + `/chat/completions`): `1/1 passed` (`deepseek-flash`, `deepseek-v4-pro`).
+   - `G34 llm-docs-java` (`job-27fe74ac709046af`): `completed` (`3.058 s`), `876` tokens (`$0.00876`, `turns=1`), `3` generated files (`docs/llm/overview.md`, `docs/llm/payments.md`, `docs/llm/build.md`), branch `pemo/llm-docs-java-33e919d3`, commit `9d812d1aa149606e52af07a1d40cd2b62ea682a9`, `4` PG steps, `3` PG actions, MR `#1` merged (`NFR-RW-01`: `gitlab_get_file=0`, `gitlab_delta=1`, `gitlab_commits=1`, `gitlab_mrs=1`, `gitlab_merges=1`, `mock-llm=0`).
+   - `G35 unit-tests-java` (`job-f27b1a6e599f7dc1`): `completed` (`4.129 s`), `1292` tokens (`$0.01292`, `turns=1`), `1` generated file (`src/test/java/com/demo/PaymentsTest.java`), real OpenJDK 21 `javac`/`java` pristine + mutation check passed, branch `pemo/unit-tests-java-4a7217c1`, commit `e9a5745f8e6444df28d1dd0c0426f121317ea826`, `4` PG steps, `3` PG actions, MR `#1` merged (`NFR-RW-01`: `gitlab_get_file=0`, `gitlab_delta=1`, `gitlab_commits=1`, `gitlab_mrs=1`, `gitlab_merges=1`, `mock-llm=0`).
+   - Live `connector-llm` `FR-L-02` (`pemo-connector` `mode=llm`, `PEMO_LLM_REQUIRE_KEY=1`, HS256 JWT):
+     - Streaming SSE (`stream: true` -> JSON): `streamed=true`, `141` tokens (`51` prompt + `90` completion, `$0.00141`, `966 ms`, `86 B` content).
+     - Streaming SSE relay (`stream: true`, `Accept: text/event-stream`): `text/event-stream`, `343 B`, `data: [DONE]`, `78` tokens (`40` prompt + `38` completion, `828 ms`).
+     - Tool-calling JSON (`get_payments_sum`, `tool_choice=auto`): `1` call (`service=payments-api`, `currency=USD`), `394` tokens (`330` prompt + `64` completion, `$0.00394`, `693 ms`).
+     - Tool-calling streaming SSE (`stream: true` + `tools`): `streamed=true`, `1` call (`service=payments-api`, `currency=EUR`), `388` tokens (`330` prompt + `58` completion, `$0.00388`, `677 ms`); `Accept: text/event-stream` relay returned `366 B` (`tool_calls` + `data: [DONE]`, `923 ms`).
+   - Exact-key secret-leak scan across entire git history (`git log --all -S`), full working copy (`8530` files), and all `10` PostgreSQL tables (`327` rows in `core.*`, `facts.*`, `public.*`): `0` leaks.
+2. **Local `k3d` RuntimeClass handler (`FR-O-02`, §5):** Owner officially approved recreating `RuntimeClass/pemo-sandbox` with `handler: runc` during local macOS `k3d` acceptance (no Kata/gVisor hypervisor), while `deploy/k8s/pemo-stack.yaml` keeps `handler: kata` for production and every runner Pod enforces `runtimeClassName: pemo-sandbox` and full security hardening.

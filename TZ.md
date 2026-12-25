@@ -320,3 +320,20 @@ and request-budget requirement of §1–§13 unchanged.
   external HTTPS providers (Wave P5) terminate TLS via an audited proxy or
   explicitly documented non-production test boundary. No overengineering or
   dead abstractions from `archive/implementation` are carried over.
+
+## 15. Owner-approved operational decisions (2026-12-25)
+
+Approved clarifications for acceptance on `main` without weakening any §1–§14
+functional, isolation, or budget invariant:
+
+- **Real LLM provider (§13 `FR-ZAI-01`):** DeepSeek OpenAI-compatible API
+  (`https://api.deepseek.com/v1`, model `deepseek-flash`) is officially
+  accepted as the active live provider for Wave P5 acceptance alongside ZAI
+  (`glm-5.3-flash`); switching providers remains purely environment-driven
+  (`PEMO_LLM_BASE_URL`, `PEMO_LLM_MODEL`, `PEMO_LLM_API_KEY`).
+- **Local `k3d` RuntimeClass handler (§3 `FR-O-02`, §5):** Production manifests
+  and Orchestrator validation keep `runtimeClassName: pemo-sandbox` with
+  `handler: kata`; in local macOS `k3d` acceptance (no Kata/gVisor hypervisor),
+  recreating `RuntimeClass/pemo-sandbox` with `handler: runc` is officially
+  accepted while keeping `runtimeClassName: pemo-sandbox` and full pod
+  hardening enforced.
