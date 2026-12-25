@@ -1,7 +1,7 @@
-# Multi-stage Blood 0.0.22 minimal Linux runtime images (arm64 / amd64):
-# - 4 services: mocks, orchestrator, connector, runner-llm-docs
-# - 6 language runners: runner-python, runner-java, runner-js-ts, runner-rust, runner-go, runner-ruby
-# Uses Ubuntu 24.04 (Clang 18 + OpenJDK 21 + unified glibc 2.39 across all 10 images).
+# Ultra-lean multi-stage Blood 0.0.22 Linux runtime images (arm64 / amd64):
+# - 3 core services + 3 builtin-verify runners on FROM scratch (~5-8 MB, zero shell/apt!)
+# - 4 toolchain runners (llm-docs, python+pytest, java OpenJDK 21, js-ts Node 22.21.1)
+# Uses --release --opt z --lto thin + strip --strip-all.
 
 FROM ubuntu:24.04 AS builder
 ARG BLOOD_VERSION=0.0.22
@@ -9,7 +9,7 @@ ARG TARGETARCH=arm64
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates clang lld curl tar git && rm -rf /var/lib/apt/lists/*
+    ca-certificates clang lld binutils curl tar git && rm -rf /var/lib/apt/lists/*
 
 RUN ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x86_64") && \
     curl -fsSL -o "/tmp/blood.tar.gz" \
@@ -24,13 +24,72 @@ COPY workspace.blood package.lock* ./
 COPY packages ./packages
 RUN mkdir -p /out && \
     blood pkg fetch && \
-    blood build pemo_mocks.main --release -o /out/pemo-mocks && \
-    blood build pemo_orchestrator.main --release -o /out/pemo-orchestrator && \
-    blood build pemo_connector.main --release -o /out/pemo-connector && \
-    blood build pemo_runner.main --release -o /out/pemo-runner
+    blood build pemo_mocks.main --release --opt z --lto thin -o /out/pemo-mocks && \
+    blood build pemo_orchestrator.main --release --opt z --lto thin -o /out/pemo-orchestrator && \
+    blood build pemo_connector.main --release --opt z --lto thin -o /out/pemo-connector && \
+    blood build pemo_runner.main --release --opt z --lto thin -o /out/pemo-runner && \
+    strip --strip-all /out/pemo-mocks /out/pemo-orchestrator /out/pemo-connector /out/pemo-runner
 
-# Base minimal runtime (non-root uid 10001, ca-certificates, writable /workspace mount point).
-FROM ubuntu:24.04 AS runtime-base
+# Assemble minimal ~4 MB glibc + DNS + TLS CA rootfs for FROM scratch containers (UID 10001).
+RUN set -eu; \
+    MULTIARCH=$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || ([ "$TARGETARCH" = "arm64" ] && echo "aarch64-linux-gnu" || echo "x86_64-linux-gnu")); \
+    mkdir -p /rootfs/lib/"$MULTIARCH" /rootfs/lib /rootfs/lib64 /rootfs/etc/ssl/certs /rootfs/usr/local/bin /rootfs/workspace; \
+    cp -L /lib/"$MULTIARCH"/libc.so.6 /rootfs/lib/"$MULTIARCH"/; \
+    for lib in libresolv.so.2 libnss_dns.so.2 libnss_files.so.2; do \
+      if [ -e /lib/"$MULTIARCH"/"$lib" ]; then cp -L /lib/"$MULTIARCH"/"$lib" /rootfs/lib/"$MULTIARCH"/; fi; \
+    done; \
+    if [ -e /lib/ld-linux-aarch64.so.1 ]; then cp -L /lib/ld-linux-aarch64.so.1 /rootfs/lib/; fi; \
+    if [ -e /lib64/ld-linux-x86-64.so.2 ]; then cp -L /lib64/ld-linux-x86-64.so.2 /rootfs/lib64/; fi; \
+    cp -L /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt; \
+    printf 'hosts: files dns\n' > /rootfs/etc/nsswitch.conf; \
+    printf 'pemo:x:10001:10001:PeMo:/workspace:/sbin/nologin\n' > /rootfs/etc/passwd; \
+    printf 'pemo:x:10001:\n' > /rootfs/etc/group; \
+    chown 10001:10001 /rootfs/workspace
+
+# --- Minimal scratch base (~4-5 MB, zero shell, zero package manager) ---
+FROM scratch AS scratch-base
+COPY --from=builder /rootfs /
+ENV TMPDIR=/workspace
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+WORKDIR /workspace
+
+# --- 3 ultra-lean core service images (~6-8 MB each!) ---
+
+FROM scratch-base AS mocks
+COPY --from=builder /out/pemo-mocks /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM scratch-base AS orchestrator
+COPY --from=builder /out/pemo-orchestrator /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM scratch-base AS connector
+COPY --from=builder /out/pemo-connector /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+# --- 3 ultra-lean builtin-verified language runners (~7 MB each!) ---
+# recipes/llm-docs-{rust,go,ruby}.yaml use `verify: builtin_docs_check` (pure Blood verifier).
+
+FROM scratch-base AS runner-rust
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM scratch-base AS runner-go
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM scratch-base AS runner-ruby
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+# --- Minimal Ubuntu 24.04 runtime base ONLY for runners needing external toolchains ---
+FROM ubuntu:24.04 AS toolchain-base
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
@@ -39,75 +98,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ENV TMPDIR=/workspace
 WORKDIR /workspace
 
-# --- 4 core service images ---
-
-FROM runtime-base AS mocks
-COPY --from=builder /out/pemo-mocks /usr/local/bin/pemo-service
-USER 10001:10001
-ENTRYPOINT ["/usr/local/bin/pemo-service"]
-
-FROM runtime-base AS orchestrator
-COPY --from=builder /out/pemo-orchestrator /usr/local/bin/pemo-service
-USER 10001:10001
-ENTRYPOINT ["/usr/local/bin/pemo-service"]
-
-FROM runtime-base AS connector
-COPY --from=builder /out/pemo-connector /usr/local/bin/pemo-service
-USER 10001:10001
-ENTRYPOINT ["/usr/local/bin/pemo-service"]
-
-FROM runtime-base AS runner-llm-docs
-RUN apt-get update && apt-get install -y --no-install-recommends python3 && \
+FROM toolchain-base AS runner-llm-docs
+RUN apt-get update && apt-get install -y --no-install-recommends python3-minimal && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/pemo-service"]
 
-# --- 6 dedicated language runner images (TZ §12 FR-BL-02) ---
-
-FROM runtime-base AS runner-python
+FROM toolchain-base AS runner-python
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pytest && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/pemo-service"]
 
-FROM runtime-base AS runner-java
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openjdk-21-jdk-headless && \
+FROM toolchain-base AS runner-java
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk-headless && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/pemo-service"]
 
-FROM runtime-base AS runner-js-ts
+FROM toolchain-base AS runner-js-ts
 ARG TARGETARCH=arm64
 ARG NODE_VERSION=22.21.1
-RUN apt-get update && apt-get install -y --no-install-recommends python3 curl xz-utils && \
+RUN apt-get update && apt-get install -y --no-install-recommends curl xz-utils && \
     NARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x64") && \
     curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NARCH}.tar.xz" | \
       tar -xJ -C /usr/local --strip-components=1 && \
     apt-get purge -y --auto-remove curl xz-utils && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
-USER 10001:10001
-ENTRYPOINT ["/usr/local/bin/pemo-service"]
-
-FROM runtime-base AS runner-rust
-RUN apt-get update && apt-get install -y --no-install-recommends python3 rustc && \
-    rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
-USER 10001:10001
-ENTRYPOINT ["/usr/local/bin/pemo-service"]
-
-FROM runtime-base AS runner-go
-RUN apt-get update && apt-get install -y --no-install-recommends python3 golang-go && \
-    rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
-USER 10001:10001
-ENTRYPOINT ["/usr/local/bin/pemo-service"]
-
-FROM runtime-base AS runner-ruby
-RUN apt-get update && apt-get install -y --no-install-recommends python3 ruby && \
-    rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/pemo-service"]

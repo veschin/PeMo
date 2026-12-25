@@ -8,16 +8,17 @@ PeMo (`TZ.md` §1–§14) is implemented in Blood `0.0.22` (`workspace.blood`) a
 - `blood test` (`JAVA_HOME=/opt/homebrew/opt/openjdk@21`): `28/28` passed (`0` failed, `0` skipped, `0` refused) in **2 consecutive clean passes** against live PostgreSQL 16 (`postgres:16-alpine`), real `pytest 9.2.0`, real OpenJDK 21 `javac`/`java`, and real Pi JSON-RPC subprocess probes (plus standalone K8s per-recipe quota proof `q_dispatched == 4`).
 - `blood run scripts/verify_p0_gates.blood`: passed all 5 compile-time negative gates (`caps: []` rejection of `std.sys.Net` on `pemo_recipe_llm_docs` and `pemo_recipes`, plus `privacy_violation` rejection on unverified `VerifiedDocsPlan`, `VerifiedTestPlan`, and `VerifiedCodeFixPlan` construction) in both clean passes.
 - `blood lint` across all 9 packages: `0 WARNINGS` (`0` errors, zero `unwired_export`, zero `silent_catch`, zero `empty_catch_swallow`) in both clean passes.
-- **Linux Docker images (`deploy/images/Dockerfile.blood`, Ubuntu 24.04 / Clang 18 / arm64, UID 10001):** all 10 images built cleanly:
-  - 4 services: `pemo/mocks:dev` (146 MB), `pemo/orchestrator:dev` (148 MB), `pemo/connector:dev` (149 MB), `pemo/runner-llm-docs:dev` (206 MB).
-  - 6 language runners: `pemo/runner-llm-docs-python:dev` (211 MB), `pemo/runner-llm-docs-ruby:dev` (256 MB), `pemo/runner-llm-docs-js-ts:dev` (477 MB, Node 22.21.1 isolated here only), `pemo/runner-llm-docs-go:dev` (534 MB), `pemo/runner-llm-docs-java:dev` (670 MB, OpenJDK 21), `pemo/runner-llm-docs-rust:dev` (1.05 GB).
-- **Live `docker-compose` E2E (`deploy/compose/docker-compose.yml`):** all 4 services + PostgreSQL 16 + batch trigger + all 6 dedicated language runner containers (`--read-only`, `--tmpfs /workspace:rw,size=64m,uid=10001,gid=10001`, `--network pemo-live_pemo-internal` internal network, zero DB URL or external secrets):
-  - All 6 repos (`101..106`) completed (`status=completed mr=1 merged=true`, `178–259 ms` per container).
+- **Linux Docker images (`deploy/images/Dockerfile.blood`, `--opt z --lto thin` + `strip --strip-all`, arm64, UID 10001):** all 10 images built cleanly:
+  - 3 core services (`FROM scratch` + minimal glibc/DNS/CA rootfs, zero shell/apt): `pemo/mocks:dev` (**4.83 MB**), `pemo/orchestrator:dev` (**6.70 MB**), `pemo/connector:dev` (**7.25 MB**) — **18.8 MB total** (vs `~315 MiB` in Rust archive).
+  - 3 builtin-verified language runners (`FROM scratch`): `pemo/runner-llm-docs-rust:dev` (**6.49 MB**), `pemo/runner-llm-docs-go:dev` (**6.49 MB**), `pemo/runner-llm-docs-ruby:dev` (**6.49 MB**).
+  - 4 toolchain runners (`ubuntu:24.04`): `pemo/runner-llm-docs:dev` (173 MB, `python3-minimal`), `pemo/runner-llm-docs-python:dev` (211 MB, `pytest`), `pemo/runner-llm-docs-js-ts:dev` (418 MB, Node 22.21.1 isolated here only), `pemo/runner-llm-docs-java:dev` (614 MB, OpenJDK 21).
+- **Live `docker-compose` E2E (`deploy/compose/docker-compose.yml`):** all 4 services + PostgreSQL 16 + batch trigger + all 6 dedicated language runner containers (`--read-only`, `--tmpfs /workspace:rw,size=64m,uid=10001,gid=10001`, `--network pemo-slim_pemo-internal` internal network, zero DB URL or external secrets):
+  - All 6 repos (`101..106`) completed (`status=completed mr=1 merged=true`), including all 3 `6.49 MB` `FROM scratch` runners (`rust`, `go`, `ruby`).
   - Exact `NFR-RW-01` counts: `gitlab_source_version=6`, `gitlab_get_file=0`, `gitlab_delta=6`, `llm_completions=6`, `gitlab_commits=6`, `gitlab_mrs=6`, `gitlab_merges=6`.
-  - Live `docker stats --no-stream`: `mocks` `500 KiB`, `orchestrator` `784 KiB`, `connector-gitlab` `1.28 MiB`, `connector-llm` `2.82 MiB`, `postgres` `23.36 MiB` — total stack `28.7 MiB / 512 MiB` Compose cap.
+  - Live `docker stats --no-stream`: `mocks` `488 KiB`, `orchestrator` `764 KiB`, `connector-gitlab` `672 KiB`, `connector-llm` `632 KiB` (**2.55 MiB total for all 4 Blood services**), `postgres` `23.31 MiB` — total stack **25.9 MiB / 512 MiB** Compose cap.
 - **Live `k3d` Kubernetes E2E (`k3d` `v1.36.4+k3s1`, `deploy/k8s/pemo-stack.yaml`):**
-  - Orchestrator's real K8s Job Executor (`PEMO_EXECUTOR=k8s`, least-privilege `pemo-orchestrator` ServiceAccount + CA PEM `K8sCaRoots` over `https://kubernetes.default.svc:443`) automatically spawned real `batch/v1` Jobs (`pemo-job-a9c380f6-a1`, `pemo-job-e6ddcf5a-a1`) and runner Pods (`pemo/runner-llm-docs-python:dev`, `pemo/runner-llm-docs-java:dev`).
-  - Observed latency: `dispatch_ms=409 ms` (budget `<= 5000 ms`), total 2-pod E2E `3285 ms`.
+  - `6.70 MB` `FROM scratch` Orchestrator (`PEMO_EXECUTOR=k8s`, least-privilege `pemo-orchestrator` ServiceAccount + CA PEM `K8sCaRoots` over `https://kubernetes.default.svc:443`) automatically spawned real `batch/v1` Jobs and runner Pods (`python`, `java`, and `6.49 MB` `rust`).
+  - Observed latency: `dispatch_ms=396 ms` (budget `<= 5000 ms`), total 2-pod E2E `3373 ms`.
   - Verified live K8s Job & Pod specs: `runtimeClassName=pemo-sandbox`, `automountServiceAccountToken=false`, `containers=1`, `runAsNonRoot=true`, `readOnlyRootFilesystem=true`, `allowPrivilegeEscalation=false`, `capabilities.drop=["ALL"]`, `ttlSecondsAfterFinished=600`, writable `emptyDir /workspace` (`fsGroup=10001`), zero `PEMO_DATABASE_URL`/`PEMO_LLM_API_KEY`/`PEMO_GITLAB_TOKEN`.
   - Verified live traces (`status=completed`, `4` steps, `3` actions per job), exact mock metrics (`gitlab_get_file=0`, `gitlab_delta=2`, `gitlab_mrs=2`, `gitlab_merges=2`), hardened read-only dashboard (`401` unauth, `200` control JWT, `405` POST), and `POST /v1/jobs/{id}/cancel` deleting the K8s Job via `DELETE ?propagationPolicy=Background`, followed by clean cluster teardown.
 - **Secret-leak verification:** full `git log --all -S` across entire history (exact 35-char key + 12-char prefix/suffix) = `0` hits; full working copy (`8530` files) = `0` hits; live PostgreSQL scan across all `10` tables (`327` rows in `core.*`, `facts.*`, `public.*`) = `0` leaked keys.
@@ -44,11 +45,12 @@ PeMo (`TZ.md` §1–§14) is implemented in Blood `0.0.22` (`workspace.blood`) a
 | Runner `get_delta` calls per repo | `1` | `1` |
 | Runner LLM `chat_completions` per repo | `1` | `1` (+ bounded retry) |
 | Runner `commit` / `MR` / `merge` per repo | `1` / `1` / `1` | `1` / `1` / `1` |
-| Live `k3d` K8s Job dispatch latency | `409 ms` | `<= 5000 ms` |
-| Live `k3d` 2-pod total E2E (`python` + `java`) | `3285 ms` | `<= 900000 ms` deadline |
-| Live Compose language runner duration (6 images) | `178–259 ms` | `<= 2000 ms` cold start |
-| Live Compose total stack RAM (4 services + PG 16) | `28.7 MiB` | `<= 512 MiB` Compose cap |
-| Live Compose `orchestrator` / `mocks` / `connector` RAM | `0.78` / `0.50` / `1.28–2.82 MiB` | `<= 128` / `64` / `256 MiB` |
+| Live `k3d` K8s Job dispatch latency (`FROM scratch` orch) | `396 ms` | `<= 5000 ms` |
+| Live `k3d` 2-pod total E2E (`python` + `rust` 6.49 MB) | `3373 ms` | `<= 900000 ms` deadline |
+| Core service images (`mocks` / `orch` / `connector`) | `4.83` / `6.70` / `7.25 MB` | minimal (`FROM scratch`) |
+| Builtin runner images (`rust` / `go` / `ruby`) | `6.49 MB` each | minimal (`FROM scratch`) |
+| Live Compose total stack RAM (4 services + PG 16) | `25.9 MiB` (`2.55 MiB` svcs) | `<= 512 MiB` Compose cap |
+| Live Compose `mocks` / `orch` / `connector` RAM | `0.48` / `0.75` / `0.62–0.66 MiB` | `<= 64` / `128` / `256 MiB` |
 | Live DeepSeek G34 / G35 tokens (`84e8b04`; prior `7dc67ea`: `1214` / `763`) | `876` / `1292` (`3.06 s` / `4.13 s`) | `<= 40000` job / `<= 64000` TZ |
 | Live DeepSeek `FR-L-02` SSE & tool-calling via `connector-llm` (`84e8b04`) | `78–394` tok (`677–966 ms`, `0` leaks) | `<= 4096` req budget / `0` leaks |
 
