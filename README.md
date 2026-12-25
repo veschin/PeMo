@@ -42,13 +42,7 @@ Provides the sole external boundary for PeMo:
 - **Operation gateway**: verifies runner HS256 JWT and target/operation permissions before calling external APIs (including live GitLab REST API v4 and OpenAI-compatible LLM providers).
 - **Idempotency & reconciliation**: enforces `X-Idempotency-Key` replay/conflict semantics, reconciles pending actions after crashes, and bounds upstream concurrency with backoff.
 
-### Context
-
 ![Connector SDK Context](docs/diagrams/02-connector-sdk-context.svg)
-
-### Sequence
-
-![Connector SDK Sequence](docs/diagrams/03-connector-sdk-sequence.svg)
 
 ## 5. Runner SDK
 
@@ -59,10 +53,4 @@ Executes typed recipes inside isolated single-container jobs:
 - **Durable steps**: ordered steps (`analyze -> generate -> verify -> publish`) checkpoint atomically and resume by `input_hash` without replaying completed calls (with bounded repair rounds for `unit-tests`).
 - **Strict budgets & optional Pi**: single batch delta read, batch commit/MR/merge, structural loop protection, and optional Pi RPC subprocess via `connector-llm`.
 
-### Context
-
-![Runner SDK Context](docs/diagrams/04-runner-sdk-context.svg)
-
-### Sequence
-
-![Runner SDK Sequence](docs/diagrams/05-runner-sdk-sequence.svg)
+![Runner SDK Context](docs/diagrams/03-runner-sdk-context.svg)
