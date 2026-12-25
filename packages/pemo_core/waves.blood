@@ -99,6 +99,26 @@ pub fn redact_secret(text: str, secret: str) -> str {
     text.replace(s, "<REDACTED>")
 }
 
+/// Extracts the outermost JSON object from raw LLM text (strips markdown ```json fences or wrapper prose).
+pub fn extract_json_object(raw: str) -> str {
+    let t = raw.trim()
+    let bytes = std.bytes.of_str(t)
+    let start: i64 = -1
+    let end: i64 = -1
+    for i in 0..bytes.len() {
+        if bytes[i] == '{' {
+            if start < 0 { start = i.to_i64() }
+        }
+        if bytes[i] == '}' {
+            end = i.to_i64()
+        }
+    }
+    if start >= 0 && end >= start {
+        return t[start.to_u64()..(end.to_u64() + 1)].clone()
+    }
+    t
+}
+
 @derive(std.Json, Eq, Show)
 pub struct BatchRepoSpec {
     pub project_id: u64

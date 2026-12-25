@@ -41,7 +41,7 @@ pub fn run_java_vuln_fix(finding: pemo_core.VulnFinding) -> RecipeSummary needs 
             prompt.push("\n")
         }
         let comp = pemo_runner_sdk.LlmSvc.chat("Emit strict JSON Java fix patch only.", prompt, "low")?
-        let patch = try { std.json.decode<pemo_core.DocsPatch>(comp.content)? } catch {
+        let patch = try { std.json.decode<pemo_core.DocsPatch>(pemo_core.extract_json_object(comp.content))? } catch {
             std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "invalid Java fix patch JSON")
         }
         let out = PatchStepOut { patch, tokens_used: comp.total_tokens, cost_usd: comp.cost_usd }
@@ -202,7 +202,7 @@ pub fn run_jira_backlog_task(issue_key: str) -> RecipeSummary needs {
             prompt.push("\n")
         }
         let comp = pemo_runner_sdk.LlmSvc.chat("Emit strict JSON Java patch only.", prompt, "low")?
-        let patch = try { std.json.decode<pemo_core.DocsPatch>(comp.content)? } catch {
+        let patch = try { std.json.decode<pemo_core.DocsPatch>(pemo_core.extract_json_object(comp.content))? } catch {
             std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "invalid Jira patch JSON")
         }
         let out = PatchStepOut { patch, tokens_used: comp.total_tokens, cost_usd: comp.cost_usd }

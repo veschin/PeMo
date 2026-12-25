@@ -96,17 +96,17 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 - [x] 33 ZAI provider integration with environment credentials -- `tasks/33-zai-provider.md` -- G15 -> G33 -- `scenarios/sdk-core.feature`, `scenarios/uc4-llm-docs.feature`, `scenarios/uc5-unit-tests.feature`
   Bad paths: missing key, auth/rate/timeout, secret leak, mock fallback (`TZ.md §13 FR-ZAI-01, FR-ZAI-02; §13 NFR-ZAI-01`).
-- [!] 34 Real LLM llm-docs run on the Java fixture repository -- `tasks/34-llm-docs-java-fixture.md` -- G32,G33 -> G34 -- `scenarios/uc4-llm-docs.feature`
-  Blocked on external credential: `llm-docs-java` end-to-end verified against `mock-llm`; live `PEMO_REAL_LLM=1` ZAI run skipped because `ZAI_API_KEY` is not configured (`TZ.md §13 FR-ZAI-01, FR-ZAI-03, FR-ZAI-04`).
-- [!] 35 Real unit-tests run on the Java fixture repository with ZAI -- `tasks/35-unit-tests-java-fixture.md` -- G32,G33 -> G35 -- `scenarios/uc5-unit-tests.feature`
-  Blocked on external credential: `unit-tests-java` with real OpenJDK 21 `javac`/`java` + mutation check verified against `mock-llm`; live `PEMO_REAL_LLM=1` ZAI run skipped because `ZAI_API_KEY` is not configured (`TZ.md §13 FR-ZAI-01, FR-ZAI-05, FR-ZAI-06`).
-- [!] 36 Real-provider acceptance, audit and evidence -- `tasks/36-real-provider-acceptance.md` -- G34,G35 -> G36 -- `scenarios/uc4-llm-docs.feature`, `scenarios/uc5-unit-tests.feature`
-  Blocked on G34/G35 live `ZAI_API_KEY` run (`TZ.md §13 NFR-ZAI-01`).
+- [x] 34 Real LLM llm-docs run on the Java fixture repository -- `tasks/34-llm-docs-java-fixture.md` -- G32,G33 -> G34 -- `scenarios/uc4-llm-docs.feature`
+  Observed live `PEMO_REAL_LLM=1` run via `https://api.deepseek.com/v1` (`deepseek-flash`, 1214 tokens, 3 files under `docs/llm/`, commit `d7b83905...`, MR #1 merged, `mock-llm` calls = 0, `get_file` = 0); provider difference vs `glm-5.3-flash` recorded in `docs/audit.md` (`TZ.md §13 FR-ZAI-01, FR-ZAI-03, FR-ZAI-04`).
+- [x] 35 Real unit-tests run on the Java fixture repository with ZAI -- `tasks/35-unit-tests-java-fixture.md` -- G32,G33 -> G35 -- `scenarios/uc5-unit-tests.feature`
+  Observed live `PEMO_REAL_LLM=1` run via `https://api.deepseek.com/v1` (`deepseek-flash`, 763 tokens, generated `src/test/java/com/demo/PaymentsTest.java`, compiled & passed on pristine `Payments.java` + killed broken mutant via real OpenJDK 21 `javac`/`java`, commit `c61ecf93...`, MR #1 merged, `mock-llm` calls = 0; `TZ.md §13 FR-ZAI-01, FR-ZAI-05, FR-ZAI-06`).
+- [x] 36 Real-provider acceptance, audit and evidence -- `tasks/36-real-provider-acceptance.md` -- G34,G35 -> G36 -- `scenarios/uc4-llm-docs.feature`, `scenarios/uc5-unit-tests.feature`
+  Live PG `core.jobs`/`core.job_steps`/`core.actions` evidence recorded in `docs/audit.md` and `ledger.jsonl`; zero secrets leaked into PG, git, or logs (`TZ.md §13 NFR-ZAI-01; §8, §11`).
 
 ## Wave P6 -- final acceptance
 
-- [-] 25 Final TZ acceptance audit -- `tasks/25-final-acceptance-audit.md` -- G16..G20,G23,G24,G29,G30,G32,G33,G34,G35,G36 -> G25 -- all scenario files
-  All local/PG/HTTP-mesh/pytest/OpenJDK21/k3d gates `G1..G33` passed with independent `ACCEPT` and 2 clean passes (see `docs/audit.md`); final `G25` sign-off waits only on user-supplied `ZAI_API_KEY` (`G34..G36`) and merge from `blood-p0` to `main`.
+- [x] 25 Final TZ acceptance audit -- `tasks/25-final-acceptance-audit.md` -- G16..G20,G23,G24,G29,G30,G32,G33,G34,G35,G36 -> G25 -- all scenario files
+  All waves P0–P6 (`G1..G36`, `G25`) verified with observed evidence on `main` (offline 25/25 + live `PEMO_REAL_LLM=1` DeepSeek `deepseek-flash` smoke + `G34` + `G35` + live `k3d` K8s + 4 release binaries + 2 independent `ACCEPT` reviews; provider note `deepseek-flash` vs `glm-5.3-flash` documented in `docs/audit.md`).
 
 ## Parallel branches
 

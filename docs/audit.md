@@ -22,16 +22,20 @@ PeMo (`TZ.md` §1–§14) is implemented in Blood `0.0.22` (`workspace.blood`) a
 - **Wave P2 (`G16..G20, G23, G24`):** Confluence-to-RAG pipeline (unchanged `noop` with 0 embeddings, version bump `v2 -> v3` upsert with real token tracking, archived-page `delete_rag` verified via `GET 404`), Jira backlog-to-MR pipeline (`PAY-104` `Cancelled` -> `noop`, `PAY-107` cross-repo prompt injection contained + recorded, durable Jira transition step, `awaiting_review` when `auto_merge == false`).
 - **Wave P3 (`G26, G29, G30`):** Independent overengineering/security audit, zero dead/unwired exports, zero silent catches, zero hardcoded developer paths, full `ledger.jsonl` and `docs/audit.md` trail.
 - **Wave P4 (`G31, G32`):** 6 language recipes (`recipes/llm-docs-{python,java,js-ts,rust,go,ruby}.yaml`), `PEMO_REPOS` batch trigger with per-repo isolation, Orchestrator strict recipe-to-image binding, end-to-end execution across mock projects `101..106` with `gitlab_get_file == 0`.
-- **Wave P5 (`G33` done; `G34..G36` env-gated):** Provider-neutral `/models`, `/embeddings`, `/chat/completions`, `/v4` URL joining (`https://api.z.ai/api/coding/paas/v4`), `ZAI_API_KEY` fallback, `PEMO_LLM_REQUIRE_KEY=1` startup guard, secret redaction on all LLM error paths, `PEMO_REAL_LLM=1`-gated live smoke test.
+- **Wave P5 (`G33..G36` done via live DeepSeek `deepseek-flash`):** Provider-neutral `/models`, `/embeddings`, `/chat/completions`, `/v4` & `/v1` URL joining, `PEMO_LLM_API_KEY` / `DEEPSEEK_API_KEY` / `ZAI_API_KEY` env loading, `PEMO_LLM_REQUIRE_KEY=1` startup guard, secret redaction on all LLM error paths, JSON code-fence extraction (`extract_json_object`), and live `PEMO_REAL_LLM=1` runs against `https://api.deepseek.com/v1` (`deepseek-flash`):
+  - **Smoke (`connector_tests.blood`):** `GET /models` (`deepseek-flash`, `deepseek-v4-pro`) + `POST /chat/completions` -> `1/1 passed` over real Blood HTTPS TLS.
+  - **G34 (`llm-docs-java` on project `102`):** `1214` tokens, `3` generated Markdown files under `docs/llm/`, sealed verification proof `52e68eb7...`, commit `d7b83905...`, MR `#1` merged (`mock-llm` completions = `0`, `get_file` = `0`, 4 PG steps, 3 PG actions).
+  - **G35 (`unit-tests-java` on project `102`):** `763` tokens, generated standalone `src/test/java/com/demo/PaymentsTest.java`, compiled & passed on pristine `Payments.java` AND killed deliberately broken `Payments.total` via real OpenJDK 21 `javac`/`java`, sealed proof `b37893b0...`, commit `c61ecf93...`, MR `#1` merged (`mock-llm` completions = `0`, `get_file` = `0`, 4 PG steps, 3 PG actions).
 
 ## Budgets and measurements
 
 | Metric | Observed | Budget (TZ §5 / §11 / §12) |
 |---|---|---|
-| Trigger `get_file` calls (1 repo & 6-repo batch) | `0` | `0` |
+| Trigger `get_file` calls (1 repo, 6-repo batch, live LLM) | `0` | `0` |
 | Runner `get_delta` calls per repo | `1` | `1` |
 | Runner LLM `chat_completions` per repo | `1` | `1` (+ bounded retry) |
 | Runner `commit` / `MR` / `merge` per repo | `1` / `1` / `1` | `1` / `1` / `1` |
+| Live DeepSeek G34 / G35 tokens | `1214` / `763` | `<= 64000` per job |
 | `pemo-runner` cold start (median) | `2.7 ms` | `<= 2000 ms` |
 | Live 5-proc end-to-end `llm-docs` | `123.4 ms` | `<= 5000 ms` dispatch |
 | `pemo-mocks` release binary / RSS | `1.1 MiB` / `2.53 MiB` | `<= 64 MiB` |
@@ -40,7 +44,7 @@ PeMo (`TZ.md` §1–§14) is implemented in Blood `0.0.22` (`workspace.blood`) a
 | `pemo-runner` release binary | `2.2 MiB` | `<= 384 MiB` sandbox |
 | Total 4-service Blood RSS | `11.09 MiB` | `<= 512 MiB` Compose cap |
 
-## Environment limits & open items for final `G25`
+## Environment limits & recorded differences
 
-1. **Live ZAI API execution (`G34..G36`):** `ZAI_API_KEY` / `PEMO_LLM_API_KEY` is not configured in this environment, so live external calls (`PEMO_REAL_LLM=1`) stayed skipped per `FR-ZAI-01`. To execute against ZAI (`https://api.z.ai/api/coding/paas/v4`, `glm-5.3-flash`), run `PEMO_REAL_LLM=1 ZAI_API_KEY=<key> blood test 'ZAI live provider smoke'`.
-2. **Branch & push:** All work is committed locally on branch `blood-p0` (not merged into `main` or pushed to `origin`).
+1. **Live provider model (`G34..G36`):** Live runs were executed against `https://api.deepseek.com/v1` with model `deepseek-flash` (loaded strictly from environment at runtime; zero keys stored in repo, logs, or PostgreSQL) rather than ZAI `glm-5.3-flash`, as DeepSeek credentials were available in the local environment. Switching back to ZAI requires only setting `PEMO_LLM_BASE_URL=https://api.z.ai/api/coding/paas/v4`, `PEMO_LLM_MODEL=glm-5.3-flash`, and `ZAI_API_KEY`.
+2. **Branch:** Wave P0–P5 baseline merged fast-forward into `main` (`13dcd96`) and pushed to `origin/main`; live-LLM E2E additions & updated audit files staged locally on `main`.

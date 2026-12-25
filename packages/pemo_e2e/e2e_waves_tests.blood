@@ -457,3 +457,118 @@ test "e2e Waves P1-P5: unit-tests (Py+Java), SVACE/Trivy Java, Confluence RAG, J
         }
     }
 }
+
+/// Wave P5 Tasks 34 & 35: Live real-LLM E2E on Java fixture project 102 (`payments-api`)
+/// through strict HTTP connectors + live PostgreSQL 16 + real OpenJDK 21 `javac`/`java` + mutation check.
+/// Gated by `PEMO_REAL_LLM=1` and skipped cleanly when unset (FR-ZAI-01).
+test "e2e Wave P5 real LLM: G34 llm-docs-java and G35 unit-tests-java (gated by PEMO_REAL_LLM=1)" {
+    provide { std.sys.Host } {
+        let enabled = (std.sys.Env.var("PEMO_REAL_LLM") ?? "0") == "1"
+        if !enabled {
+            return ()
+        }
+        let api_key = std.sys.Env.var("PEMO_LLM_API_KEY") ?? (std.sys.Env.var("DEEPSEEK_API_KEY") ?? (std.sys.Env.var("ZAI_API_KEY") ?? ""))
+        assert !api_key.trim().is_empty()
+        let base_url = std.sys.Env.var("PEMO_LLM_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4"
+        let model = std.sys.Env.var("PEMO_LLM_MODEL") ?? "glm-5.3-flash"
+        let allow_local = base_url.contains("127.0.0.1") || base_url.contains("localhost")
+        let fetch_cfg = http.ClientFetchConfig { allow_http: allow_local, allow_private_ips: allow_local }
+
+        let orch_cfg = pemo_orchestrator.OrchConfig { db_url: E2E_PG_URL, internal_secret: pemo_core.DEV_INTERNAL_SECRET }
+        let gl_cfg = pemo_connector.ConnectorServerConfig {
+            mode: "gitlab"
+            db_url: E2E_PG_URL
+            internal_secret: pemo_core.DEV_INTERNAL_SECRET
+            gitlab_token: pemo_core.FIXTURE_TOKEN
+            llm_api_key: ""
+            llm_model: ""
+        }
+        let llm_cfg = pemo_connector.ConnectorServerConfig {
+            mode: "llm"
+            db_url: E2E_PG_URL
+            internal_secret: pemo_core.DEV_INTERNAL_SECRET
+            gitlab_token: ""
+            llm_api_key: api_key
+            llm_model: model.clone()
+        }
+
+        let conn = pemo_orchestrator.connect_pg(E2E_PG_URL)?
+        defer pg.Conn.close(move conn)
+        let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+
+        provide { pemo_mocks.MockApp, http.DnsLookup, http.ClientFetch(fetch_cfg), SplitUpstreamMesh(orch_cfg, gl_cfg, llm_cfg, base_url) } {
+            // =========================================================================
+            // G34: REAL LLM llm-docs-java ON PROJECT 102 (payments-api)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "p5-real-docs-java")?
+            let j_docs = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "llm-docs-java"
+                target: pemo_core.TargetSpec { key: "p5-real-docs-java", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "real-docs-java-1"
+                image: "pemo/runner-llm-docs-java:dev"
+                auto_merge: true
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let docs_sum = pemo_runner.run_llm_docs_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_docs.job_id.clone()
+                job_token: j_docs.job_token
+                runner_id: "runner-real-docs"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            })?
+            assert docs_sum.status == "completed"
+            assert docs_sum.merged
+            assert docs_sum.mr_iid == 1
+            assert docs_sum.tokens_used > 0
+            let m_docs = read_mock_metrics()?
+            assert m_docs.gitlab_get_file == 0
+            assert m_docs.gitlab_delta == 1
+            assert m_docs.gitlab_commits == 1
+            assert m_docs.gitlab_mrs == 1
+            assert m_docs.gitlab_merges == 1
+            assert m_docs.llm_completions == 0 // Real provider called, NOT mock-llm!
+            let tr_docs = pemo_orchestrator.get_trace(mut conn, j_docs.job_id)?
+            assert tr_docs.status == "completed"
+            assert tr_docs.steps.len() == 4
+            assert tr_docs.actions.len() == 3
+            std.sys.Stdio.eprintln("REAL_LLM G34 llm-docs-java OK model=$model tokens=${docs_sum.tokens_used} mr=${docs_sum.mr_iid} steps=${tr_docs.steps.len()} actions=${tr_docs.actions.len()}")
+
+            // =========================================================================
+            // G35: REAL LLM unit-tests-java ON PROJECT 102 (REAL OPENJDK 21 + MUTATION)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "p5-real-ut-java")?
+            let j_ut = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests-java"
+                target: pemo_core.TargetSpec { key: "p5-real-ut-java", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "real-ut-java-1"
+                auto_merge: true
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let ut_sum = pemo_runner.run_unit_tests_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_ut.job_id.clone()
+                job_token: j_ut.job_token
+                runner_id: "runner-real-ut"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            })?
+            assert ut_sum.status == "completed"
+            assert ut_sum.merged
+            assert ut_sum.mr_iid == 1
+            assert ut_sum.tokens_used > 0
+            let m_ut = read_mock_metrics()?
+            assert m_ut.gitlab_get_file == 0
+            assert m_ut.gitlab_delta == 1
+            assert m_ut.gitlab_commits == 1
+            assert m_ut.gitlab_mrs == 1
+            assert m_ut.gitlab_merges == 1
+            assert m_ut.llm_completions == 0 // Real provider called, NOT mock-llm!
+            let tr_ut = pemo_orchestrator.get_trace(mut conn, j_ut.job_id)?
+            assert tr_ut.status == "completed"
+            assert tr_ut.steps.len() == 4
+            assert tr_ut.actions.len() == 3
+            std.sys.Stdio.eprintln("REAL_LLM G35 unit-tests-java OK model=$model tokens=${ut_sum.tokens_used} mr=${ut_sum.mr_iid} steps=${tr_ut.steps.len()} actions=${tr_ut.actions.len()}")
+        }
+    }
+}

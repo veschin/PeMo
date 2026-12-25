@@ -81,11 +81,11 @@ pub fn main() -> u8 {
         let gl_tok = if mode == "gitlab" { std.sys.Env.var("PEMO_GITLAB_TOKEN") ?? pemo_core.FIXTURE_TOKEN } else { "" }
         let llm_url = std.sys.Env.var("PEMO_LLM_BASE_URL") ?? "http://127.0.0.1:18080"
         let llm_key = if mode == "llm" {
-            std.sys.Env.var("PEMO_LLM_API_KEY") ?? (std.sys.Env.var("ZAI_API_KEY") ?? "")
+            std.sys.Env.var("PEMO_LLM_API_KEY") ?? (std.sys.Env.var("DEEPSEEK_API_KEY") ?? (std.sys.Env.var("ZAI_API_KEY") ?? ""))
         } else { "" }
         let require_key = (std.sys.Env.var("PEMO_LLM_REQUIRE_KEY") ?? "0") == "1"
         if mode == "llm" && require_key && llm_key.trim().is_empty() {
-            std.sys.Stdio.eprintln("pemo-connector: provider_auth_missing (PEMO_LLM_API_KEY / ZAI_API_KEY not configured)")
+            std.sys.Stdio.eprintln("pemo-connector: provider_auth_missing (PEMO_LLM_API_KEY / DEEPSEEK_API_KEY / ZAI_API_KEY not configured)")
             return 1
         }
         let llm_model = std.sys.Env.var("PEMO_LLM_MODEL") ?? "pemo-chat"

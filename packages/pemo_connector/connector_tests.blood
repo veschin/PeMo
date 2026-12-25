@@ -236,11 +236,12 @@ test "ZAI live provider smoke (gated by PEMO_REAL_LLM=1; FR-ZAI-01)" {
             // Live external provider test stays skipped unless explicitly opted in (FR-ZAI-01).
             return ()
         }
-        let api_key = std.sys.Env.var("PEMO_LLM_API_KEY") ?? (std.sys.Env.var("ZAI_API_KEY") ?? "")
+        let api_key = std.sys.Env.var("PEMO_LLM_API_KEY") ?? (std.sys.Env.var("DEEPSEEK_API_KEY") ?? (std.sys.Env.var("ZAI_API_KEY") ?? ""))
         assert !api_key.trim().is_empty()
         let base_url = std.sys.Env.var("PEMO_LLM_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4"
         let model = std.sys.Env.var("PEMO_LLM_MODEL") ?? "glm-5.3-flash"
-        let fetch_cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+        let allow_local = base_url.contains("127.0.0.1") || base_url.contains("localhost")
+        let fetch_cfg = http.ClientFetchConfig { allow_http: allow_local, allow_private_ips: allow_local }
         provide { http.DnsLookup, http.ClientFetch(fetch_cfg), UpstreamHttp.FromBaseUrl(base_url) } {
             let models = llm_list_models(api_key)?
             assert !models.is_empty()

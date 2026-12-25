@@ -68,14 +68,19 @@ pub fn run_unit_tests(since_version: str = "") -> RecipeSummary needs {
         }
     } else {
         let prompt = "Generate unit tests under $test_prefix for service ${ctx.target.service} (${ctx.target.language}).\n"
-        prompt.push("Return strict JSON {\"files\":[{\"path\":\"$test_prefix...\",\"content\":\"...\"}],\"summary\":\"...\"}.\n")
+        prompt.push("Return strict JSON {\"files\":[{\"path\":\"$test_prefix...\",\"content\":\"...\"}],\"summary\":\"...\"}. Do not wrap JSON in markdown fences.\n")
+        if is_java {
+            prompt.push("Write a standalone Java test class com.demo.PaymentsTest at src/test/java/com/demo/PaymentsTest.java with public static void main(String[] args) and NO external libraries (no JUnit). Assert real behavior of every method in the source code and throw new AssertionError(...) if a result is wrong.\n")
+        } else {
+            prompt.push("Write pytest tests at tests/test_app.py importing from app and asserting real outputs for multiple cases.\n")
+        }
         for f in analyzed.files {
             prompt.push("\n--- SOURCE: ${f.path} ---\n")
             prompt.push(f.content)
             prompt.push("\n")
         }
         let comp = pemo_runner_sdk.LlmSvc.chat("Emit strict JSON unit tests only.", prompt, "low")?
-        let patch = try { std.json.decode<pemo_core.DocsPatch>(comp.content)? } catch {
+        let patch = try { std.json.decode<pemo_core.DocsPatch>(pemo_core.extract_json_object(comp.content))? } catch {
             std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "LLM did not return valid DocsPatch JSON")
         }
         let out = PatchStepOut { patch, tokens_used: comp.total_tokens, cost_usd: comp.cost_usd }

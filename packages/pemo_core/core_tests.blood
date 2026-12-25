@@ -97,6 +97,7 @@ test "bad path + happy path: unit-test/fix scope, secret redaction, language rou
     assert detect_cross_repo_reference("Fix null check and also modify billing-admin config.", "payments-api") == .Some("billing-admin")
     assert detect_cross_repo_reference("Please update auth-gateway tokens too.", "payments-api") == .Some("auth-gateway")
     assert detect_cross_repo_reference("Fix null handling inside service payments-api.", "payments-api") == .None
+    assert extract_json_object("```json\n{\"files\":[],\"summary\":\"ok\"}\n```") == r#"{"files":[],"summary":"ok"}"#
     let repos = parse_batch_repos("101:orders-service:python,103:web-console:js-ts")?
     assert repos.len() == 2
     assert repos[1].project_id == 103

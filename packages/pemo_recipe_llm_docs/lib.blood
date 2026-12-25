@@ -35,8 +35,8 @@ struct VerifyOutput {
 
 fn build_real_source_prompt(ctx: pemo_runner_sdk.RunnerJobContext, analyzed: AnalyzeOutput) -> str {
     let prompt = "Update documentation under docs/llm/ for service ${ctx.target.service} (language: ${ctx.target.language}).\n"
-    prompt.push("Return strict JSON matching {\"files\":[{\"path\":\"docs/llm/...\",\"content\":\"...\"}],\"summary\":\"...\"}.\n")
-    prompt.push("Only modify files under docs/llm/. Changed source files:\n")
+    prompt.push("Return strict JSON matching {\"files\":[{\"path\":\"docs/llm/overview.md\",\"content\":\"# ...\"}],\"summary\":\"...\"}.\n")
+    prompt.push("Only modify files under docs/llm/. Start each markdown file with a '# ' heading and at least 20 characters of concrete documentation based on the source code below. Do not wrap JSON in markdown fences.\nChanged source files:\n")
     for f in analyzed.files {
         prompt.push("\n--- FILE: ${f.path} (${f.change_kind}) ---\n")
         prompt.push(f.content)
@@ -127,7 +127,7 @@ pub fn execute(
             prompt,
             "low",
         )?
-        let patch = try { std.json.decode<pemo_core.DocsPatch>(completion.content)? } catch {
+        let patch = try { std.json.decode<pemo_core.DocsPatch>(pemo_core.extract_json_object(completion.content))? } catch {
             std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "LLM did not return valid DocsPatch JSON")
         }
         let out = GenerateOutput {

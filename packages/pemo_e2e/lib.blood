@@ -48,3 +48,45 @@ pub layer InProcessMesh(
         fail pemo_core.PemoError.make(403, "policy_blocked", "runner egress outside allowed connectors blocked: $base_url")
     }
 }
+
+/// Split-upstream HTTP mesh for real-LLM E2E tests (Tasks 34 & 35; gated by PEMO_REAL_LLM=1):
+/// routes `connector-gitlab` to in-process `pemo_mocks.MockApp` while routing `connector-llm`
+/// to the real external provider (`PEMO_LLM_BASE_URL`) over HTTPS (`http.ClientFetch`).
+pub layer SplitUpstreamMesh(
+    orch_cfg: pemo_orchestrator.OrchConfig,
+    gl_cfg: pemo_connector.ConnectorServerConfig,
+    llm_cfg: pemo_connector.ConnectorServerConfig,
+    real_llm_base_url: str,
+): pemo_runner.ServiceHttp needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.App, http.Client,
+} {
+    fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let hdrs = ""
+        if !bearer_token.is_empty() { hdrs.push("Authorization: Bearer $bearer_token\r\n") }
+        if !idem_key.is_empty() { hdrs.push("X-Idempotency-Key: $idem_key\r\n") }
+        if base_url == ORCH_URL {
+            let r = provide { pemo_orchestrator.OrchApp(orch_cfg) } {
+                http.call(method, path, hdrs, body)
+            }
+            return (r.status, resp_text(r))
+        }
+        if base_url == CONN_GL_URL {
+            let r = provide { pemo_connector.UpstreamHttp.FromApp } {
+                provide { pemo_connector.ConnectorApp(gl_cfg) } {
+                    http.call(method, path, hdrs, body)
+                }
+            }
+            return (r.status, resp_text(r))
+        }
+        if base_url == CONN_LLM_URL {
+            let r = provide { pemo_connector.UpstreamHttp.FromBaseUrl(real_llm_base_url) } {
+                provide { pemo_connector.ConnectorApp(llm_cfg) } {
+                    http.call(method, path, hdrs, body)
+                }
+            }
+            return (r.status, resp_text(r))
+        }
+        fail pemo_core.PemoError.make(403, "policy_blocked", "runner egress outside allowed connectors blocked: $base_url")
+    }
+}
