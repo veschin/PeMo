@@ -529,6 +529,10 @@ fn handle_gitlab(mut s: MockState, method: http.Method, path: str, query: str, b
 }
 
 fn handle_confluence(mut s: MockState, method: http.Method, path: str, query: str, body: str) -> http.Response {
+    if s.fault_confluence_once {
+        s.fault_confluence_once = false
+        return json_resp(503, r#"{"statusCode":503,"message":"Confluence unavailable"}"#)
+    }
     if path == "/rest/api/space" || path == "/rest/api/space/DOCS" {
         if method != .Get { return http.Response.wrong_method("GET") }
         return json_resp(200, r#"{"id":1000,"key":"DOCS","name":"Documentation"}"#)
@@ -582,6 +586,10 @@ fn handle_confluence(mut s: MockState, method: http.Method, path: str, query: st
 }
 
 fn handle_jira(mut s: MockState, method: http.Method, path: str, body: str) -> http.Response {
+    if s.fault_jira_once {
+        s.fault_jira_once = false
+        return json_resp(503, r#"{"errorMessages":["Jira unavailable"],"errors":{}}"#)
+    }
     if path == "/rest/api/2/serverInfo" {
         return json_resp(200, r#"{"baseUrl":"https://jira.example.com","version":"9.4.17","versionNumbers":[9,4,17],"deploymentType":"Server","serverTitle":"Jira"}"#)
     }
@@ -667,11 +675,11 @@ fn handle_llm(mut s: MockState, method: http.Method, path: str, body: str) -> ht
         s.fault_llm_once = false
         return json_resp(503, r#"{"error":{"message":"upstream provider unavailable","type":"server_error","code":"provider_unavailable"}}"#)
     }
-    if path == "/v1/models" {
+    if path == "/v1/models" || path == "/models" {
         if method != .Get { return http.Response.wrong_method("GET") }
         return json_resp(200, r#"{"object":"list","data":[{"id":"pemo-chat","object":"model","created":1798062909,"owned_by":"pemo","max_model_len":270336}]}"#)
     }
-    if path == "/v1/embeddings" {
+    if path == "/v1/embeddings" || path == "/embeddings" {
         if method != .Post { return http.Response.wrong_method("POST") }
         s.metrics.llm_embeddings += 1
         let cnt = try {
@@ -687,7 +695,7 @@ fn handle_llm(mut s: MockState, method: http.Method, path: str, body: str) -> ht
         let toks = cnt * 8
         return json_resp(200, "{\"data\":[${std.text.join(items, ",")}],\"usage\":{\"prompt_tokens\":$toks,\"total_tokens\":$toks}}")
     }
-    if path == "/v1/chat/completions" {
+    if path == "/v1/chat/completions" || path == "/chat/completions" {
         if method != .Post { return http.Response.wrong_method("POST") }
         let parsed = try {
             std.json.decode<LlmChatReq>(body)?
@@ -715,13 +723,29 @@ fn handle_llm(mut s: MockState, method: http.Method, path: str, body: str) -> ht
                 }]
                 summary: "fixture docs patch for $service"
             })
-        } else if all_text.contains("tests/test_app.py") || all_text.contains("src/test/java") {
+        } else if all_text.contains("src/test/java/") {
+            std.json.encode(pemo_core.DocsPatch {
+                files: [pemo_core.DocsPatchFile {
+                    path: "src/test/java/com/demo/PaymentsTest.java"
+                    content: "package com.demo;\n\npublic class PaymentsTest {\n    public static void main(String[] args) {\n        int got = Payments.total(new int[]{1, 2, 3});\n        if (got != 6) {\n            throw new AssertionError(\"expected 6, got \" + got);\n        }\n    }\n}\n"
+                }]
+                summary: "fixture java unit tests"
+            })
+        } else if all_text.contains("tests/test_app.py") || all_text.contains("unit tests under tests/") {
             std.json.encode(pemo_core.DocsPatch {
                 files: [pemo_core.DocsPatchFile {
                     path: "tests/test_app.py"
                     content: "from app import total\n\ndef test_total():\n    assert total([1, 2, 3]) == 6\n"
                 }]
                 summary: "fixture unit tests"
+            })
+        } else if all_text.contains("CVE-") || all_text.contains("SVACE-") || all_text.contains("Jira task") {
+            std.json.encode(pemo_core.DocsPatch {
+                files: [pemo_core.DocsPatchFile {
+                    path: "src/main/java/com/demo/Payments.java"
+                    content: "package com.demo;\n\npublic class Payments {\n    // fixed by PeMo automated Java patch\n    public static int total(int[] values) {\n        if (values == null) { return 0; }\n        int sum = 0;\n        for (int v : values) {\n            sum += v;\n        }\n        return sum;\n    }\n}\n"
+                }]
+                summary: "fixture java fix patch"
             })
         } else {
             std.json.encode(pemo_core.DocsPatch {
@@ -755,7 +779,11 @@ fn handle_llm(mut s: MockState, method: http.Method, path: str, body: str) -> ht
     json_resp(404, r#"{"error":{"message":"not found","type":"invalid_request_error","code":"not_found"}}"#)
 }
 
-fn handle_trivy(method: http.Method, path: str, query: str) -> http.Response {
+fn handle_trivy(mut s: MockState, method: http.Method, path: str, query: str) -> http.Response {
+    if s.fault_trivy_once {
+        s.fault_trivy_once = false
+        return json_resp(503, r#"{"message":"503 Trivy Unavailable"}"#)
+    }
     if path != "/api/v1/findings" { return json_resp(404, r#"{"message":"404 Not Found"}"#) }
     if method != .Get { return http.Response.wrong_method("GET") }
     let proj = query_param(query, "project")
@@ -763,7 +791,7 @@ fn handle_trivy(method: http.Method, path: str, query: str) -> http.Response {
         return json_resp(200, r#"[{"id":"CVE-2026-0001","project_id":101,"severity":"HIGH","package":"openssl","installed_version":"3.0.1","fixed_version":"3.0.2","file":"src/app.py"}]"#)
     }
     if proj == "102" {
-        return json_resp(200, r#"[{"id":"CVE-2026-0001","project_id":102,"severity":"HIGH","package":"jackson","installed_version":"2.15.0","fixed_version":"2.17.0","file":"src/main/java/com/demo/Payments.java"}]"#)
+        return json_resp(200, r#"[{"id":"CVE-2026-0001","project_id":102,"severity":"HIGH","package":"jackson","installed_version":"2.15.0","fixed_version":"2.17.0","file":"src/main/java/com/demo/Payments.java"},{"id":"CVE-2026-0002","project_id":102,"severity":"HIGH","package":"netty","installed_version":"4.1.90","fixed_version":"4.1.108","file":"src/main/java/com/demo/Payments.java"}]"#)
     }
     json_resp(404, r#"{"message":"404 Not Found"}"#)
 }
@@ -883,6 +911,9 @@ pub fn dispatch(mut s: MockState, req: http.Request) -> http.Response {
         }
         if parsed.service == "gitlab" { s.fault_gitlab_once = true }
         if parsed.service == "llm" { s.fault_llm_once = true }
+        if parsed.service == "jira" { s.fault_jira_once = true }
+        if parsed.service == "confluence" { s.fault_confluence_once = true }
+        if parsed.service == "trivy" { s.fault_trivy_once = true }
         return json_resp(200, r#"{"ok":true}"#)
     }
     if path.starts_with("/_admin/gitlab/projects/") && path.ends_with("/files") && method == .Post {
@@ -912,7 +943,7 @@ pub fn dispatch(mut s: MockState, req: http.Request) -> http.Response {
     if host == "mock-confluence" { return handle_confluence(mut s, method, path, query, body) }
     if host == "mock-jira" { return handle_jira(mut s, method, path, body) }
     if host == "mock-llm" { return handle_llm(mut s, method, path, body) }
-    if host == "mock-trivy" { return handle_trivy(method, path, query) }
+    if host == "mock-trivy" { return handle_trivy(mut s, method, path, query) }
     if host == "mock-svace" { return handle_svace(method, path, query) }
     if host == "mock-rag" { return handle_rag(mut s, method, path, body, idem_key) }
 

@@ -1,0 +1,8 @@
+name: llm-docs-js-ts
+language: js-ts
+image: pemo/runner-llm-docs-js-ts:dev
+schedule: "0 2 * * *"
+auto_merge: true
+source_paths: ["src/**", "README.md"]
+output_paths: ["docs/llm/**"]
+verify: builtin_docs_check

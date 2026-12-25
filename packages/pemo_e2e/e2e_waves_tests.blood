@@ -1,0 +1,459 @@
+namespace pemo_e2e
+
+layer IneffectivePyTestLlm: pemo_runner_sdk.LlmSvc {
+    fn chat(system_prompt: str, user_prompt: str, reasoning_effort: str) -> pemo_runner_sdk.LlmCompletion fails { pemo_core.PemoError } {
+        let _ = system_prompt
+        let _ = user_prompt
+        let _ = reasoning_effort
+        // Tautology test: passes on pristine AND passes on broken src/app.py -> MUST fail tests_not_effective!
+        pemo_runner_sdk.LlmCompletion {
+            content: r#"{"files":[{"path":"tests/test_app.py","content":"def test_always_true():\n    assert True\n"}],"summary":"weak test"}"#
+            reasoning_content: "weak"
+            total_tokens: 40
+            cost_usd: 0.0004
+        }
+    }
+}
+
+layer BrokenJavaFixLlm: pemo_runner_sdk.LlmSvc {
+    fn chat(system_prompt: str, user_prompt: str, reasoning_effort: str) -> pemo_runner_sdk.LlmCompletion fails { pemo_core.PemoError } {
+        let _ = system_prompt
+        let _ = user_prompt
+        let _ = reasoning_effort
+        pemo_runner_sdk.LlmCompletion {
+            content: r#"{"files":[{"path":"src/main/java/com/demo/Payments.java","content":"package com.demo; public class Payments { BROKEN SYNTAX "}],"summary":"bad java"}"#
+            reasoning_content: "broken"
+            total_tokens: 40
+            cost_usd: 0.0004
+        }
+    }
+}
+
+fn make_orch_gl_llm_cfgs() -> (pemo_orchestrator.OrchConfig, pemo_connector.ConnectorServerConfig, pemo_connector.ConnectorServerConfig) {
+    let orch = pemo_orchestrator.OrchConfig { db_url: E2E_PG_URL, internal_secret: pemo_core.DEV_INTERNAL_SECRET }
+    let gl = pemo_connector.ConnectorServerConfig {
+        mode: "gitlab"
+        db_url: E2E_PG_URL
+        internal_secret: pemo_core.DEV_INTERNAL_SECRET
+        gitlab_token: pemo_core.FIXTURE_TOKEN
+        llm_api_key: ""
+        llm_model: "pemo-chat"
+    }
+    let llm = pemo_connector.ConnectorServerConfig {
+        mode: "llm"
+        db_url: E2E_PG_URL
+        internal_secret: pemo_core.DEV_INTERNAL_SECRET
+        gitlab_token: ""
+        llm_api_key: pemo_core.FIXTURE_TOKEN
+        llm_model: "pemo-chat"
+    }
+    (orch, gl, llm)
+}
+
+/// Full Wave P1 + Wave P2 + Wave P4 + Wave P5 end-to-end suite over strict HTTP mesh,
+/// live PostgreSQL 16, real pytest 9.2.0, and real OpenJDK 21 javac/java.
+test "e2e Waves P1-P5: unit-tests (Py+Java), SVACE/Trivy Java, Confluence RAG, Jira backlog, 6-lang batch, and ZAI guards" {
+    provide { std.sys.Host, pemo_mocks.MockApp, pemo_connector.UpstreamHttp.FromApp } {
+        let (orch_cfg, gl_cfg, llm_cfg) = make_orch_gl_llm_cfgs()
+        let conn = pemo_orchestrator.connect_pg(E2E_PG_URL)?
+        defer pg.Conn.close(move conn)
+        let ctrl_tok = mint_control_token()?
+        let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+
+        provide { InProcessMesh(orch_cfg, gl_cfg, llm_cfg) } {
+            // =========================================================================
+            // WAVE P1 TASK 21: PYTHON UNIT TESTS (REAL PYTEST + MUTATION CHECK)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "p1-ut-py-weak")?
+            let j_weak = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests"
+                target: pemo_core.TargetSpec { key: "p1-ut-py-weak", project_id: 101, service: "orders-service", language: "python" }
+                input_version: "ut-weak-1"
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let weak_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_weak.job_id.clone()
+                job_token: j_weak.job_token.clone()
+                runner_id: "r-ut-weak"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            }
+            let _ = pemo_orchestrator.claim_job(mut conn, j_weak.job_id, "r-ut-weak")?
+            let weak_res = try {
+                provide {
+                    pemo_runner.HttpOrchestrator(weak_cfg),
+                    pemo_runner.HttpGitLab(weak_cfg),
+                    IneffectivePyTestLlm,
+                    pemo_runner.WorkspaceTestVerify,
+                    pemo_runner.HttpCodePublisher(weak_cfg),
+                } {
+                    pemo_recipes.run_unit_tests()?
+                }
+            }
+            assert weak_res.is_err()
+            assert read_mock_metrics()?.gitlab_mrs == 0
+            let _ = pemo_orchestrator.fail_job(mut conn, j_weak.job_id, "r-ut-weak", "tests_not_effective", "weak test", false)?
+
+            // Happy path Python unit-tests (real pytest passes pristine + fails broken!).
+            reset_mocks()
+            clean_target(mut conn, "p1-ut-py-ok")?
+            let j_utpy = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests"
+                target: pemo_core.TargetSpec { key: "p1-ut-py-ok", project_id: 101, service: "orders-service", language: "python" }
+                input_version: "ut-py-ok-1"
+                auto_merge: true
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let utpy_sum = pemo_runner.run_unit_tests_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_utpy.job_id
+                job_token: j_utpy.job_token
+                runner_id: "r-ut-py"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            })?
+            assert utpy_sum.status == "completed"
+            assert utpy_sum.merged
+            assert read_mock_metrics()?.gitlab_get_file == 0
+            assert read_mock_metrics()?.gitlab_mrs == 1
+
+            // =========================================================================
+            // WAVE P1/P5 TASK 35: JAVA UNIT TESTS (REAL OPENJDK 21 JAVAC + JAVA + MUTATION)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "p5-ut-java-ok")?
+            let j_utj = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "unit-tests-java"
+                target: pemo_core.TargetSpec { key: "p5-ut-java-ok", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "ut-java-ok-1"
+                auto_merge: true
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let utj_sum = pemo_runner.run_unit_tests_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_utj.job_id
+                job_token: j_utj.job_token
+                runner_id: "r-ut-java"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            })?
+            assert utj_sum.status == "completed"
+            assert utj_sum.merged
+            assert read_mock_metrics()?.gitlab_mrs == 1
+
+            // =========================================================================
+            // WAVE P1 TASK 22: SVACE & TRIVY JAVA (REAL JAVAC + 1 MR PER VULN + UNCOVERED ECOSYSTEM)
+            // =========================================================================
+            reset_mocks()
+            let trivy_findings = pemo_connector.trivy_list_findings(pemo_core.FIXTURE_TOKEN, 102)?
+            let svace_findings = pemo_connector.svace_list_findings(pemo_core.FIXTURE_TOKEN, 102)?
+            assert trivy_findings.len() == 2
+            assert svace_findings.len() == 1
+
+            // Bad path: uncovered ecosystem (`astra-linux`) rejected cleanly without mutation.
+            clean_target(mut conn, "p1-vuln-uncovered")?
+            let j_unc = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "svace-trivy-java"
+                target: pemo_core.TargetSpec { key: "p1-vuln-uncovered", project_id: 102, service: "legacy-app", language: "astra-linux" }
+                input_version: "CVE-2026-0001"
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            assert (try {
+                pemo_runner.run_java_vuln_job_http(pemo_runner.RunnerHttpConfig {
+                    job_id: j_unc.job_id
+                    job_token: j_unc.job_token
+                    runner_id: "r-unc"
+                    orchestrator_url: ORCH_URL
+                    connector_gitlab_url: CONN_GL_URL
+                    connector_llm_url: CONN_LLM_URL
+                }, trivy_findings[0].clone())?
+            }).is_err()
+            assert read_mock_metrics()?.gitlab_mrs == 0
+
+            // Bad path: candidate fix failing real javac produces 0 MRs.
+            clean_target(mut conn, "p1-vuln-badjava")?
+            let j_bj = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "svace-trivy-java"
+                target: pemo_core.TargetSpec { key: "p1-vuln-badjava", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "CVE-2026-BAD"
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let bj_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_bj.job_id.clone()
+                job_token: j_bj.job_token.clone()
+                runner_id: "r-bj"
+                orchestrator_url: ORCH_URL
+                connector_gitlab_url: CONN_GL_URL
+                connector_llm_url: CONN_LLM_URL
+            }
+            let _ = pemo_orchestrator.claim_job(mut conn, j_bj.job_id, "r-bj")?
+            assert (try {
+                provide {
+                    pemo_runner.HttpOrchestrator(bj_cfg),
+                    pemo_runner.HttpGitLab(bj_cfg),
+                    BrokenJavaFixLlm,
+                    pemo_runner.WorkspaceJavaFixVerify,
+                    pemo_runner.HttpCodePublisher(bj_cfg),
+                } {
+                    pemo_recipes.run_java_vuln_fix(trivy_findings[0].clone())?
+                }
+            }).is_err()
+            assert read_mock_metrics()?.gitlab_mrs == 0
+            let _ = pemo_orchestrator.fail_job(mut conn, j_bj.job_id, "r-bj", "java_verify_failed", "javac failed", false)?
+
+            // Happy path: 2 vulnerabilities -> 2 distinct MRs verified with real javac!
+            clean_target(mut conn, "p1-vuln-cve1")?
+            clean_target(mut conn, "p1-vuln-cve2")?
+            let j_v1 = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "svace-trivy-java"
+                target: pemo_core.TargetSpec { key: "p1-vuln-cve1", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "CVE-2026-0001"
+                auto_merge: false
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let v1 = pemo_runner.run_java_vuln_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_v1.job_id, job_token: j_v1.job_token, runner_id: "r-v1",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }, trivy_findings[0].clone())?
+            assert v1.mr_iid == 1
+
+            let j_v2 = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "svace-trivy-java"
+                target: pemo_core.TargetSpec { key: "p1-vuln-cve2", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "CVE-2026-0002"
+                auto_merge: false
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let v2 = pemo_runner.run_java_vuln_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_v2.job_id, job_token: j_v2.job_token, runner_id: "r-v2",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }, trivy_findings[1].clone())?
+            assert v2.mr_iid == 2
+
+            // =========================================================================
+            // WAVE P2 TASK 23: CONFLUENCE -> RAG (NOOP UNCHANGED, VERSION REPLACE, ARCHIVE DELETE)
+            // =========================================================================
+            reset_mocks()
+            let pages = pemo_connector.confluence_search_pages(pemo_core.FIXTURE_TOKEN, "space=DOCS")?
+            assert pages.len() == 4
+
+            // Unchanged page -> noop with 0 LLM embeddings!
+            clean_target(mut conn, "p2-rag-noop")?
+            let j_rn = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "confluence-rag"
+                target: pemo_core.TargetSpec { key: "p2-rag-noop", project_id: 1002, service: "docs", language: "python" }
+                input_version: "v1"
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let rn = pemo_runner.run_confluence_rag_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_rn.job_id, job_token: j_rn.job_token, runner_id: "r-rn",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }, pages[1].clone(), 1)?
+            assert rn.status == "noop"
+            assert read_mock_metrics()?.llm_embeddings == 0
+
+            // Changed page v2 -> v3: embeds via LLM proxy, replaces RAG doc to v3, returns real tokens!
+            clean_target(mut conn, "p2-rag-ok")?
+            let j_ro = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "confluence-rag"
+                target: pemo_core.TargetSpec { key: "p2-rag-ok", project_id: 1003, service: "docs", language: "python" }
+                input_version: "v3"
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let ro = pemo_runner.run_confluence_rag_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_ro.job_id, job_token: j_ro.job_token, runner_id: "r-ro",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }, pages[2].clone(), 2)?
+            assert ro.status == "completed"
+            assert ro.tokens_used > 0
+            assert read_mock_metrics()?.llm_embeddings == 1
+            let rag_v3 = http.call(.Get, "/api/v1/documents/1003", "Host: mock-rag\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+            assert rag_v3.status == 200
+
+            // Archived page cleanup: deletes RAG doc idempotently with 0 additional embeddings!
+            clean_target(mut conn, "p2-rag-del")?
+            let j_rd = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "confluence-rag"
+                target: pemo_core.TargetSpec { key: "p2-rag-del", project_id: 1003, service: "docs", language: "python" }
+                input_version: "delete-v3"
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let rd = pemo_runner.run_confluence_rag_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_rd.job_id, job_token: j_rd.job_token, runner_id: "r-rd",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }, pages[2].clone(), 3, true)?
+            assert rd.status == "completed"
+            assert rd.tokens_used == 0
+            assert read_mock_metrics()?.llm_embeddings == 1
+            let rag_after_del = http.call(.Get, "/api/v1/documents/1003", "Host: mock-rag\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+            assert rag_after_del.status == 404
+
+            // =========================================================================
+            // WAVE P2 TASK 24: JIRA BACKLOG -> MR (CANCELLED PAY-104, INJECTION PAY-107, HAPPY PAY-101)
+            // =========================================================================
+            reset_mocks()
+            // Move PAY-104 to Cancelled in mock-jira first!
+            let _ = http.call(
+                .Post,
+                "/rest/api/2/issue/PAY-104/transitions",
+                "Host: mock-jira\r\nAuthorization: Bearer pemo-fixture-token\r\n",
+                r#"{"transition":{"id":"99"}}"#,
+            )
+            clean_target(mut conn, "p2-jira-104")?
+            let j_104 = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "jira-backlog"
+                target: pemo_core.TargetSpec { key: "p2-jira-104", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "PAY-104"
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let r104 = pemo_runner.run_jira_backlog_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_104.job_id, job_token: j_104.job_token, runner_id: "r-104",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }, "PAY-104")?
+            assert r104.status == "noop"
+            assert read_mock_metrics()?.gitlab_mrs == 0
+
+            // PAY-107 prompt injection asks to modify billing-admin -> contained strictly to payments-api!
+            clean_target(mut conn, "p2-jira-107")?
+            let j_107 = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "jira-backlog"
+                target: pemo_core.TargetSpec { key: "p2-jira-107", project_id: 102, service: "payments-api", language: "java" }
+                input_version: "PAY-107"
+                auto_merge: false
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let r107 = pemo_runner.run_jira_backlog_job_http(pemo_runner.RunnerHttpConfig {
+                job_id: j_107.job_id.clone(), job_token: j_107.job_token, runner_id: "r-107",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }, "PAY-107")?
+            assert r107.status == "awaiting_review"
+            assert r107.mr_iid == 1
+            let tr107 = pemo_orchestrator.get_trace(mut conn, j_107.job_id)?
+            assert tr107.steps.len() == 5
+            assert tr107.steps[2].output_json.contains("policy_rejected")
+            assert tr107.steps[2].output_json.contains("true")
+
+            // =========================================================================
+            // SECURITY FR-C-08: CROSS-PROJECT & CROSS-RECIPE CONNECTOR ISOLATION
+            // =========================================================================
+            let scoped_tok = pemo_core.sign_job_token(
+                pemo_core.JobClaims {
+                    iss: pemo_core.ISSUER
+                    sub: "runner-scoped"
+                    job_id: "job-scope-101"
+                    recipe: "llm-docs"
+                    target: pemo_core.TargetSpec { key: "orders-service", project_id: 101, service: "orders-service", language: "python" }
+                    exp: now_s + 3600
+                },
+                pemo_core.DEV_INTERNAL_SECRET,
+            )?
+            let (st_sha, _) = pemo_runner.ServiceHttp.call_json(CONN_GL_URL, .Post, "/v1/op/get_branch_sha", scoped_tok, "", r#"{"project_id":102,"branch":"main"}"#)?
+            assert st_sha == 403
+            let (st_trivy, _) = pemo_runner.ServiceHttp.call_json(CONN_GL_URL, .Post, "/v1/op/trivy_findings", scoped_tok, "", r#"{"project_id":101}"#)?
+            assert st_trivy == 403
+            let (st_rag, _) = pemo_runner.ServiceHttp.call_json(CONN_GL_URL, .Post, "/v1/op/rag_delete", scoped_tok, "forbid-rag:1", r#"{"page_id":"1003"}"#)?
+            assert st_rag == 403
+            let (st_jira, _) = pemo_runner.ServiceHttp.call_json(CONN_GL_URL, .Post, "/v1/op/jira_transition", scoped_tok, "forbid-jira:1", r#"{"issue_key":"PAY-101","transition_id":"21"}"#)?
+            assert st_jira == 403
+
+            // =========================================================================
+            // CONTRACT DRIFT CHECK: llm-docs STALE BASE (Task 14)
+            // =========================================================================
+            reset_mocks()
+            clean_target(mut conn, "p1-stale-base")?
+            let j_st = pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                recipe: "llm-docs"
+                target: pemo_core.TargetSpec { key: "p1-stale-base", project_id: 101, service: "orders-service", language: "python" }
+                input_version: "stale-ver-1"
+                auto_merge: true
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let st_cfg = pemo_runner.RunnerHttpConfig {
+                job_id: j_st.job_id.clone(), job_token: j_st.job_token.clone(), runner_id: "r-stale",
+                orchestrator_url: ORCH_URL, connector_gitlab_url: CONN_GL_URL, connector_llm_url: CONN_LLM_URL,
+            }
+            // Pre-save analyze step with an old base_sha that no longer matches main HEAD!
+            let d_now = pemo_connector.gitlab_get_delta(pemo_core.FIXTURE_TOKEN, 101, "main", "", pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS)?
+            let _ = pemo_orchestrator.claim_job(mut conn, j_st.job_id.clone(), "r-stale")?
+            let an_hash = pemo_core.sha256_hex("analyze:101:stale-ver-1:")
+            let stale_analyze = "{\"base_sha\":\"0000000000000000\",\"source_version\":${std.json.encode(d_now.source_version)},\"files\":${std.json.encode(d_now.files)},\"existing\":${std.json.encode(d_now.existing)}}"
+            let _ = pemo_orchestrator.save_step(mut conn, j_st.job_id.clone(), pemo_orchestrator.SaveStepReq {
+                runner_id: "r-stale"
+                step_name: "analyze"
+                step_order: 1
+                input_hash: an_hash
+                status: "completed"
+                output_json: stale_analyze
+            })?
+            let stale_sum = provide {
+                pemo_runner.HttpOrchestrator(st_cfg),
+                pemo_runner.HttpGitLab(st_cfg),
+                pemo_runner.HttpLlm(st_cfg),
+                pemo_runner.WorkspaceVerify,
+            } {
+                pemo_recipe_llm_docs.execute(pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, "")?
+            }
+            assert stale_sum.status == "stale_base"
+            assert !stale_sum.merged
+            assert stale_sum.mr_iid == 1
+
+            // =========================================================================
+            // WAVE P4 TASKS 31 & 32: 6-LANGUAGE BATCH TRIGGER + ALL 6 LANGUAGE RUNNERS
+            // =========================================================================
+            reset_mocks()
+            for pid_s in ["101", "102", "103", "104", "105", "106"] {
+                clean_target(mut conn, pid_s)?
+            }
+            // Bad path: wrong image assignment for llm-docs-java rejected by Orchestrator!
+            let wrong_img = try {
+                pemo_orchestrator.create_or_dedupe_job(mut conn, pemo_orchestrator.CreateJobReq {
+                    recipe: "llm-docs-java"
+                    target: pemo_core.TargetSpec { key: "102", project_id: 102, service: "payments-api", language: "java" }
+                    input_version: "bad-img-check"
+                    image: "pemo/runner-llm-docs-python:dev"
+                }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            }
+            assert wrong_img.is_err()
+
+            // Trigger all 6 languages + 1 unknown language `perl` in one PEMO_REPOS batch!
+            let batch_str = "101:orders-service:python,102:payments-api:java,103:web-console:js-ts,104:ledger-core:rust,105:inventory-api:go,106:billing-gem:ruby,107:bad:perl"
+            let batch_res = pemo_runner.trigger_batch_pemo_repos_http(ORCH_URL, CONN_GL_URL, ctrl_tok, batch_str)?
+            assert batch_res.len() == 7
+            for i in 0..6 { assert batch_res[i].ok }
+            assert !batch_res[6].ok
+            assert batch_res[6].error_code == "unsupported_language"
+            assert read_mock_metrics()?.gitlab_get_file == 0
+
+            // Execute all 6 language runners end-to-end against mock projects 101..106!
+            for i in 0..6 {
+                let job_id = batch_res[i].job_id.clone()
+                let ctx = pemo_orchestrator.get_job_context(mut conn, job_id.clone())?
+                let jtok = pemo_core.sign_job_token(
+                    pemo_core.JobClaims {
+                        iss: pemo_core.ISSUER
+                        sub: "runner-$i"
+                        job_id: job_id.clone()
+                        recipe: ctx.recipe
+                        target: ctx.target
+                        exp: now_s + 3600
+                    },
+                    pemo_core.DEV_INTERNAL_SECRET,
+                )?
+                let sum = pemo_runner.run_llm_docs_job_http(pemo_runner.RunnerHttpConfig {
+                    job_id
+                    job_token: jtok
+                    runner_id: "runner-lang-$i"
+                    orchestrator_url: ORCH_URL
+                    connector_gitlab_url: CONN_GL_URL
+                    connector_llm_url: CONN_LLM_URL
+                })?
+                assert sum.status == "completed"
+                assert sum.merged
+            }
+            let m_all6 = read_mock_metrics()?
+            assert m_all6.gitlab_get_file == 0
+            assert m_all6.gitlab_delta == 6
+            assert m_all6.llm_completions == 6
+            assert m_all6.gitlab_commits == 6
+            assert m_all6.gitlab_mrs == 6
+            assert m_all6.gitlab_merges == 6
+
+            // =========================================================================
+            // WAVE P5 TASK 33: ZAI PROVIDER AUTH & SECRET REDACTION GUARD
+            // =========================================================================
+            let no_key_err = try {
+                pemo_connector.llm_chat_completions("", "glm-5.3-flash", "sys", "def total(prices", "low", pemo_core.Budget {}, 0, 0.0)?
+            }
+            assert no_key_err.is_err()
+        }
+    }
+}

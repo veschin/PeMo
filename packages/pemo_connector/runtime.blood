@@ -103,20 +103,61 @@ struct RawMrReq {
     description: str
 }
 
-/// Enforces runner permission by target and operation (FR-C-08).
+priv fn is_gitlab_recipe(recipe: str) -> bool {
+    recipe == "llm-docs"
+        || recipe.starts_with("llm-docs-")
+        || recipe == "unit-tests"
+        || recipe == "unit-tests-java"
+        || recipe == "svace-trivy-java"
+        || recipe == "jira-backlog"
+}
+
+/// Enforces runner permission by control role, target project_id, recipe, and operation (FR-C-08).
 pub fn enforce_permission(claims: pemo_core.JobClaims, project_id: u64, operation: str) -> () fails { pemo_core.PemoError } {
-    if claims.target.project_id != project_id {
+    let is_control = claims.sub == "orchestrator-control"
+    if is_control {
+        if operation == "get_source_version"
+            || operation == "get_snapshot"
+            || operation == "trivy_findings"
+            || operation == "svace_findings"
+            || operation == "confluence_pages"
+            || operation == "jira_search"
+            || operation == "jira_get_issue"
+            || operation == "llm_models"
+        {
+            return ()
+        }
+        fail pemo_core.PemoError.make(403, "permission_denied", "control token cannot perform mutation: $operation")
+    }
+
+    if project_id != 0 && claims.target.project_id != project_id {
         fail pemo_core.PemoError.make(403, "permission_denied", "runner token target project_id ${claims.target.project_id} cannot access project $project_id")
     }
-    if operation != "get_source_version"
-        && operation != "get_snapshot"
-        && operation != "get_delta"
-        && operation != "create_commit"
-        && operation != "create_merge_request"
-        && operation != "merge_merge_request"
-        && operation != "chat_completions"
+
+    let allowed = if operation == "get_source_version"
+        || operation == "get_snapshot"
+        || operation == "get_delta"
+        || operation == "get_branch_sha"
+        || operation == "create_commit"
+        || operation == "create_merge_request"
+        || operation == "merge_merge_request"
+        || operation == "chat_completions"
     {
-        fail pemo_core.PemoError.make(403, "permission_denied", "operation not permitted: $operation")
+        is_gitlab_recipe(claims.recipe)
+    } else if operation == "trivy_findings" || operation == "svace_findings" {
+        claims.recipe == "svace-trivy-java"
+    } else if operation == "confluence_pages" || operation == "rag_upsert" || operation == "rag_delete" || operation == "embeddings" {
+        claims.recipe == "confluence-rag"
+    } else if operation == "jira_search" || operation == "jira_get_issue" || operation == "jira_transition" {
+        claims.recipe == "jira-backlog"
+    } else if operation == "llm_models" {
+        true
+    } else {
+        false
+    }
+
+    if !allowed {
+        fail pemo_core.PemoError.make(403, "permission_denied", "recipe ${claims.recipe} is not permitted for operation: $operation")
     }
 }
 
@@ -199,7 +240,7 @@ pub service UpstreamHttp {
     fn send(host: str, method: http.Method, target: str, auth_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError }
 }
 
-fn resp_body_text(r: http.Response) -> str {
+priv fn resp_body_text(r: http.Response) -> str {
     match r.body {
         .Text(t) => t.clone()
         .Bytes(bs) => std.text.from_utf8_lossy(bs.view_of())
@@ -225,7 +266,8 @@ pub layer UpstreamHttp.FromApp: UpstreamHttp needs { http.App } {
 
 pub fn join_upstream_url(base_url: str, target: str) -> str {
     let base = if base_url.ends_with("/") { base_url[0..(base_url.len() - 1)].clone() } else { base_url.clone() }
-    if base.ends_with("/v1") && target.starts_with("/v1/") {
+    let has_ver_suffix = base.ends_with("/v1") || base.ends_with("/v2") || base.ends_with("/v3") || base.ends_with("/v4")
+    if has_ver_suffix && target.starts_with("/v1/") {
         return "$base${target[3..target.len()]}"
     }
     "$base$target"
@@ -503,9 +545,14 @@ pub fn llm_chat_completions(
         ]
         chat_template_kwargs: RawLlmKwargs { reasoning_effort: reasoning_effort.clone() }
     })
-    let (st, resp_body) = send_with_backoff("mock-llm", .Post, "/v1/chat/completions", api_key, "", req_body, 1)?
+    let (st, resp_body) = try {
+        send_with_backoff("mock-llm", .Post, "/chat/completions", api_key, "", req_body, 1)?
+    } catch {
+        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } =>
+            fail pemo_core.PemoError { status, code, message: pemo_core.redact_secret(message, api_key), retryable, retry_after_ms }
+    }
     if st != 200 {
-        fail pemo_core.PemoError.make(st, "llm_provider_error", resp_body, st == 429 || st >= 500, 1000)
+        fail pemo_core.PemoError.make(st, "llm_provider_error", pemo_core.redact_secret(resp_body, api_key), st == 429 || st >= 500, 1000)
     }
     let decoded = try { std.json.decode<RawLlmResp>(resp_body)? } catch {
         std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "malformed LLM completion JSON")

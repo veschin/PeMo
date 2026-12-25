@@ -1,6 +1,6 @@
 namespace pemo_recipe_llm_docs
 
-pub const DEFAULT_SOURCE_PATHS: str = "src/**,scripts/**,internal/**,lib/**,README.md"
+pub const DEFAULT_SOURCE_PATHS: str = "src/**,cmd/**,scripts/**,internal/**,lib/**,README.md"
 pub const DEFAULT_OUTPUT_PATHS: str = "docs/llm/**"
 
 @derive(std.Json, Eq, Show)
@@ -173,7 +173,7 @@ pub fn execute(
             std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid saved publish step")
         }
     } else {
-        let outcome = pemo_runner_sdk.GitLabSvc.publish_verified(ctx, analyzed.source_version, verified_plan)?
+        let outcome = pemo_runner_sdk.GitLabSvc.publish_verified(ctx, analyzed.source_version, analyzed.base_sha, verified_plan)?
         let _ = pemo_runner_sdk.OrchestratorSvc.save_step(
             "publish",
             4,
@@ -186,7 +186,7 @@ pub fn execute(
         outcome
     }
 
-    let final_status = if pub_out.merged { "completed" } else { "awaiting_review" }
+    let final_status = if pub_out.merged { "completed" } else if ctx.auto_merge { "stale_base" } else { "awaiting_review" }
     pemo_runner_sdk.OrchestratorSvc.complete(final_status)?
 
     LlmDocsRunSummary {

@@ -42,14 +42,14 @@ fn cell_str(row: Vec<Option<Vec<u8>>>, idx: u64) -> str {
     }
 }
 
-fn cell_u64(row: Vec<Option<Vec<u8>>>, idx: u64) -> u64 {
+priv fn cell_u64(row: Vec<Option<Vec<u8>>>, idx: u64) -> u64 {
     try { std.num.parse_u64(cell_str(row, idx))? } catch {
         std.Malformed {} => 0
         std.Overflow {} => 0
     }
 }
 
-fn is_ident_part(part: str) -> bool {
+priv fn is_ident_part(part: str) -> bool {
     if part.is_empty() || part.len() > 63 { return false }
     let bytes = std.bytes.of_str(part)
     for i in 0..bytes.len() {

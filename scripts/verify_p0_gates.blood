@@ -2,7 +2,7 @@
 // Run with: blood run scripts/verify_p0_gates.blood
 namespace verify_p0_gates
 
-fn expect_check_fails(probe_path: str, code: str, expected_diag: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn expect_pkg_check_fails(pkg_dir: str, probe_path: str, code: str, expected_diag: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     try {
         std.sys.write_text(probe_path, code)?
     } catch {
@@ -15,7 +15,7 @@ fn expect_check_fails(probe_path: str, code: str, expected_diag: str) -> bool ne
         try { std.sys.Fs.remove(probe_path)? } catch { _ => () }
     }
     let cmd = std.sys.Command {
-        args: ["check", "packages/pemo_recipe_llm_docs"]
+        args: ["check", pkg_dir.clone()]
         timeout_ns: 30_000_000_000
         ..std.sys.command("blood")
     }
@@ -38,18 +38,38 @@ fn expect_check_fails(probe_path: str, code: str, expected_diag: str) -> bool ne
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let ok_caps = expect_check_fails(
+        let ok_caps_docs = expect_pkg_check_fails(
+            "packages/pemo_recipe_llm_docs",
             "packages/pemo_recipe_llm_docs/neg_probe_caps.blood",
             "namespace pemo_recipe_llm_docs\npub fn bad_net() -> u8 { provide { std.sys.Net } { 0 } }\n",
             "provide",
         )
-        let ok_gate = expect_check_fails(
+        let ok_caps_recipes = expect_pkg_check_fails(
+            "packages/pemo_recipes",
+            "packages/pemo_recipes/neg_probe_caps.blood",
+            "namespace pemo_recipes\npub fn bad_net() -> u8 { provide { std.sys.Net } { 0 } }\n",
+            "provide",
+        )
+        let ok_gate_docs = expect_pkg_check_fails(
+            "packages/pemo_recipe_llm_docs",
             "packages/pemo_recipe_llm_docs/neg_probe_gate.blood",
             "namespace pemo_recipe_llm_docs\npub fn bad_bypass() -> pemo_runner_sdk.VerifiedDocsPlan {\n    pemo_runner_sdk.VerifiedDocsPlan { patch: pemo_core.DocsPatch { files: [], summary: \"x\" }, actions: [], proof_hash: \"fake\" }\n}\n",
             "privacy_violation",
         )
-        if ok_caps && ok_gate {
-            std.sys.Stdio.eprintln("verify_p0_gates: ok (caps:[] isolation + sealed VerifiedDocsPlan gate rejected at compile time)")
+        let ok_gate_tests = expect_pkg_check_fails(
+            "packages/pemo_recipes",
+            "packages/pemo_recipes/neg_probe_test_gate.blood",
+            "namespace pemo_recipes\npub fn bad_test_bypass() -> pemo_runner_sdk.VerifiedTestPlan {\n    pemo_runner_sdk.VerifiedTestPlan { patch: pemo_core.DocsPatch { files: [], summary: \"x\" }, actions: [], proof_hash: \"fake\" }\n}\n",
+            "privacy_violation",
+        )
+        let ok_gate_fix = expect_pkg_check_fails(
+            "packages/pemo_recipes",
+            "packages/pemo_recipes/neg_probe_fix_gate.blood",
+            "namespace pemo_recipes\npub fn bad_fix_bypass() -> pemo_runner_sdk.VerifiedCodeFixPlan {\n    pemo_runner_sdk.VerifiedCodeFixPlan { patch: pemo_core.DocsPatch { files: [], summary: \"x\" }, actions: [], label: \"CVE\", proof_hash: \"fake\" }\n}\n",
+            "privacy_violation",
+        )
+        if ok_caps_docs && ok_caps_recipes && ok_gate_docs && ok_gate_tests && ok_gate_fix {
+            std.sys.Stdio.eprintln("verify_p0_gates: ok (both recipe packages caps:[] + all 3 sealed verification gates rejected at compile time)")
             0
         } else {
             std.sys.Stdio.eprintln("verify_p0_gates: FAILED")

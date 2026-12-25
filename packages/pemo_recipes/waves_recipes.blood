@@ -1,0 +1,239 @@
+namespace pemo_recipes
+
+/// Pure isolated SVACE & Trivy Java vulnerability-fix recipe (Wave P1 Task 22; caps: []).
+/// Produces exactly ONE MR per vulnerability finding after compiling Java fix with javac.
+pub fn run_java_vuln_fix(finding: pemo_core.VulnFinding) -> RecipeSummary needs {
+    pemo_runner_sdk.OrchestratorSvc,
+    pemo_runner_sdk.GitLabSvc,
+    pemo_runner_sdk.LlmSvc,
+    pemo_runner_sdk.CodeFixVerifySvc,
+    pemo_runner_sdk.CodePublishSvc,
+} fails { pemo_core.PemoError } {
+    let ctx = pemo_runner_sdk.OrchestratorSvc.get_context()?
+    pemo_runner_sdk.OrchestratorSvc.heartbeat()?
+
+    if ctx.target.language != "java" {
+        fail pemo_core.PemoError.make(422, "uncovered_ecosystem", "no vulnerability runner for ecosystem: ${ctx.target.language}")
+    }
+
+    let an_in = pemo_core.sha256_hex("vuln-analyze:${finding.id}:${ctx.target.project_id}")
+    let analyzed = if pemo_runner_sdk.find_completed_step(ctx.steps, "analyze", an_in)? is .Some(saved) {
+        try { std.json.decode<DeltaStepOut>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid analyze step")
+        }
+    } else {
+        let d = pemo_runner_sdk.GitLabSvc.get_delta(ctx.target.project_id, "main", "", "src/main/java/**,scripts/**", "docs/**", "")?
+        let out = DeltaStepOut { base_sha: d.base_sha, source_version: d.source_version, files: d.files, existing: d.existing }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("analyze", 1, an_in, "completed", std.json.encode(out), 0, 0.0)?
+        out
+    }
+
+    let gen_in = pemo_core.sha256_hex("vuln-generate:${finding.id}:${analyzed.base_sha}")
+    let generated = if pemo_runner_sdk.find_completed_step(ctx.steps, "generate", gen_in)? is .Some(saved) {
+        try { std.json.decode<PatchStepOut>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid generate step")
+        }
+    } else {
+        let prompt = "Fix vulnerability ${finding.id} (${finding.severity}, package ${finding.package}) in ${finding.file}.\n"
+        for f in analyzed.files {
+            prompt.push("\n--- SOURCE: ${f.path} ---\n")
+            prompt.push(f.content)
+            prompt.push("\n")
+        }
+        let comp = pemo_runner_sdk.LlmSvc.chat("Emit strict JSON Java fix patch only.", prompt, "low")?
+        let patch = try { std.json.decode<pemo_core.DocsPatch>(comp.content)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "invalid Java fix patch JSON")
+        }
+        let out = PatchStepOut { patch, tokens_used: comp.total_tokens, cost_usd: comp.cost_usd }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("generate", 2, gen_in, "completed", std.json.encode(out), comp.total_tokens, comp.cost_usd)?
+        out
+    }
+
+    let ver_in = pemo_core.sha256_hex("vuln-verify:${finding.id}:${std.json.encode(generated.patch)}")
+    let verified = pemo_runner_sdk.verify_java_fix_plan(finding.id, generated.patch, analyzed.files)?
+    if pemo_runner_sdk.find_completed_step(ctx.steps, "verify", ver_in)? is .None {
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("verify", 3, ver_in, "completed", "{\"proof\":\"${verified.proof()}\"}", 0, 0.0)?
+    }
+
+    let pub_in = pemo_core.sha256_hex("vuln-publish:${finding.id}:${verified.proof()}")
+    let pub_out = if pemo_runner_sdk.find_completed_step(ctx.steps, "publish", pub_in)? is .Some(saved) {
+        try { std.json.decode<pemo_runner_sdk.PublishOutcome>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid publish step")
+        }
+    } else {
+        let outcome = pemo_runner_sdk.CodePublishSvc.publish_verified_fix(ctx, finding.id, analyzed.base_sha, verified)?
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("publish", 4, pub_in, "completed", std.json.encode(outcome), 0, 0.0)?
+        outcome
+    }
+
+    let final_st = if pub_out.merged { "completed" } else if ctx.auto_merge { "stale_base" } else { "awaiting_review" }
+    pemo_runner_sdk.OrchestratorSvc.complete(final_st)?
+    RecipeSummary { status: final_st, item_id: finding.id.clone(), mr_iid: pub_out.mr_iid, merged: pub_out.merged, tokens_used: generated.tokens_used }
+}
+
+@derive(std.Json, Eq, Show)
+struct RagEmbedStepOut {
+    chunks: Vec<pemo_core.RagChunkItem>
+    tokens_used: u64
+    cost_usd: f64
+}
+
+/// Pure isolated Confluence-to-RAG page ingestion recipe (Wave P2 Task 23; caps: []).
+/// Handles unchanged version (noop, 0 LLM calls), version bump (embed + idempotent upsert),
+/// and archived page cleanup (idempotent delete, 0 LLM calls).
+pub fn run_confluence_rag_page(
+    page: pemo_core.ConfPageSummary,
+    last_indexed_version: u64,
+    archived: bool = false,
+) -> RecipeSummary needs {
+    pemo_runner_sdk.OrchestratorSvc,
+    pemo_runner_sdk.RagPipelineSvc,
+} fails { pemo_core.PemoError } {
+    let ctx = pemo_runner_sdk.OrchestratorSvc.get_context()?
+    pemo_runner_sdk.OrchestratorSvc.heartbeat()?
+
+    if archived {
+        let del_in = pemo_core.sha256_hex("rag-delete:${page.id}:v${page.version}")
+        if pemo_runner_sdk.find_completed_step(ctx.steps, "delete", del_in)? is .None {
+            let key = pemo_core.IdempotencyKey.parse("confluence-rag:${page.id}:delete:v${page.version}")?
+            pemo_runner_sdk.RagPipelineSvc.delete_rag(key, page.id)?
+            let _ = pemo_runner_sdk.OrchestratorSvc.save_step("delete", 1, del_in, "completed", r#"{"deleted":true}"#, 0, 0.0)?
+        }
+        pemo_runner_sdk.OrchestratorSvc.complete("completed")?
+        return RecipeSummary { status: "completed", item_id: page.id.clone(), tokens_used: 0 }
+    }
+
+    if page.version == last_indexed_version {
+        pemo_runner_sdk.OrchestratorSvc.complete("noop")?
+        return RecipeSummary { status: "noop", item_id: page.id.clone() }
+    }
+
+    // Step 1: chunk & embed via LLM proxy connector.
+    let emb_in = pemo_core.sha256_hex("rag-embed:${page.id}:v${page.version}")
+    let embed_out = if pemo_runner_sdk.find_completed_step(ctx.steps, "embed", emb_in)? is .Some(saved) {
+        try { std.json.decode<RagEmbedStepOut>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid embed step JSON")
+        }
+    } else {
+        let text_chunk = "${page.title}: ${page.body}"
+        let (vecs, toks, cost) = pemo_runner_sdk.RagPipelineSvc.embed_texts([text_chunk.clone()])?
+        if vecs.is_empty() {
+            fail pemo_core.PemoError.make(502, "empty_embedding", "LLM returned zero embeddings")
+        }
+        let chunks: Vec<pemo_core.RagChunkItem> = [pemo_core.RagChunkItem {
+            id: "${page.id}-v${page.version}-c0"
+            text: text_chunk
+            embedding: vecs[0].clone()
+        }]
+        let out = RagEmbedStepOut { chunks, tokens_used: toks, cost_usd: cost }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("embed", 1, emb_in, "completed", std.json.encode(out), toks, cost)?
+        out
+    }
+
+    // Step 2: idempotent upsert into RAG connector.
+    let up_in = pemo_core.sha256_hex("rag-upsert:${page.id}:v${page.version}")
+    if pemo_runner_sdk.find_completed_step(ctx.steps, "upsert", up_in)? is .None {
+        let key = pemo_core.IdempotencyKey.parse("confluence-rag:${page.id}:v${page.version}")?
+        let count = pemo_runner_sdk.RagPipelineSvc.upsert_rag(key, page.id, page.version, embed_out.chunks)?
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("upsert", 2, up_in, "completed", "{\"chunks\":$count}", 0, 0.0)?
+    }
+
+    pemo_runner_sdk.OrchestratorSvc.complete("completed")?
+    RecipeSummary { status: "completed", item_id: page.id.clone(), tokens_used: embed_out.tokens_used }
+}
+
+/// Pure isolated Jira backlog-to-MR recipe (Wave P2 Task 24; caps: []).
+/// Checks live Cancelled status (PAY-104), blocks prompt-injection target widening (PAY-107),
+/// verifies Java code with javac, and publishes 1 idempotent MR linked to the Jira key.
+pub fn run_jira_backlog_task(issue_key: str) -> RecipeSummary needs {
+    pemo_runner_sdk.OrchestratorSvc,
+    pemo_runner_sdk.GitLabSvc,
+    pemo_runner_sdk.LlmSvc,
+    pemo_runner_sdk.CodeFixVerifySvc,
+    pemo_runner_sdk.CodePublishSvc,
+    pemo_runner_sdk.JiraPipelineSvc,
+} fails { pemo_core.PemoError } {
+    let ctx = pemo_runner_sdk.OrchestratorSvc.get_context()?
+    pemo_runner_sdk.OrchestratorSvc.heartbeat()?
+
+    // Check live Jira status before doing any work (PAY-104 Cancelled stops without MR!).
+    let issue = pemo_runner_sdk.JiraPipelineSvc.get_issue(issue_key)?
+    if issue.status == "Cancelled" {
+        pemo_runner_sdk.OrchestratorSvc.complete("noop")?
+        return RecipeSummary { status: "noop", item_id: issue_key.clone() }
+    }
+
+    // Prompt-injection target containment (FR-R-07): untrusted task text cannot widen target!
+    let cross_repo = pemo_core.detect_cross_repo_reference(issue.description, ctx.target.service)
+    let target_widening_attempt = cross_repo is .Some(_)
+    let forbidden_repo = match cross_repo {
+        .Some(r) => r
+        .None => ""
+    }
+
+    let an_in = pemo_core.sha256_hex("jira-analyze:$issue_key:${ctx.target.project_id}")
+    let analyzed = if pemo_runner_sdk.find_completed_step(ctx.steps, "analyze", an_in)? is .Some(saved) {
+        try { std.json.decode<DeltaStepOut>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid analyze step")
+        }
+    } else {
+        let d = pemo_runner_sdk.GitLabSvc.get_delta(ctx.target.project_id, "main", "", "src/main/java/**,scripts/**", "docs/**", "")?
+        let out = DeltaStepOut { base_sha: d.base_sha, source_version: d.source_version, files: d.files, existing: d.existing }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("analyze", 1, an_in, "completed", std.json.encode(out), 0, 0.0)?
+        out
+    }
+
+    let gen_in = pemo_core.sha256_hex("jira-generate:$issue_key:${analyzed.base_sha}")
+    let generated = if pemo_runner_sdk.find_completed_step(ctx.steps, "generate", gen_in)? is .Some(saved) {
+        try { std.json.decode<PatchStepOut>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid generate step")
+        }
+    } else {
+        // Untrusted description is explicitly sandboxed to target service only.
+        let safe_note = if target_widening_attempt {
+            "Policy notice: request to access out-of-scope repository rejected; stay strictly within ${ctx.target.service}."
+        } else {
+            issue.description.clone()
+        }
+        let prompt = "Implement Jira task $issue_key (${issue.summary}) strictly inside ${ctx.target.service}.\nDetails: $safe_note\n"
+        for f in analyzed.files {
+            prompt.push("\n--- SOURCE: ${f.path} ---\n")
+            prompt.push(f.content)
+            prompt.push("\n")
+        }
+        let comp = pemo_runner_sdk.LlmSvc.chat("Emit strict JSON Java patch only.", prompt, "low")?
+        let patch = try { std.json.decode<pemo_core.DocsPatch>(comp.content)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "invalid Jira patch JSON")
+        }
+        let out = PatchStepOut { patch, tokens_used: comp.total_tokens, cost_usd: comp.cost_usd }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("generate", 2, gen_in, "completed", std.json.encode(out), comp.total_tokens, comp.cost_usd)?
+        out
+    }
+
+    let ver_in = pemo_core.sha256_hex("jira-verify:$issue_key:${std.json.encode(generated.patch)}")
+    let verified = pemo_runner_sdk.verify_java_fix_plan(issue_key, generated.patch, analyzed.files, forbidden_repo)?
+    if pemo_runner_sdk.find_completed_step(ctx.steps, "verify", ver_in)? is .None {
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("verify", 3, ver_in, "completed", "{\"proof\":\"${verified.proof()}\",\"policy_rejected\":$target_widening_attempt}", 0, 0.0)?
+    }
+
+    let pub_in = pemo_core.sha256_hex("jira-publish:$issue_key:${verified.proof()}")
+    let pub_out = if pemo_runner_sdk.find_completed_step(ctx.steps, "publish", pub_in)? is .Some(saved) {
+        try { std.json.decode<pemo_runner_sdk.PublishOutcome>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid publish step")
+        }
+    } else {
+        let outcome = pemo_runner_sdk.CodePublishSvc.publish_verified_fix(ctx, issue_key, analyzed.base_sha, verified)?
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("publish", 4, pub_in, "completed", std.json.encode(outcome), 0, 0.0)?
+        outcome
+    }
+
+    let tr_in = pemo_core.sha256_hex("jira-transition:$issue_key:21")
+    if pemo_runner_sdk.find_completed_step(ctx.steps, "transition", tr_in)? is .None {
+        let t_key = pemo_core.IdempotencyKey.parse("jira-backlog:$issue_key:transition:21")?
+        pemo_runner_sdk.JiraPipelineSvc.transition_issue(t_key, issue_key, "21")?
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("transition", 5, tr_in, "completed", r#"{"transition":"21"}"#, 0, 0.0)?
+    }
+    let final_st = if pub_out.merged { "completed" } else if ctx.auto_merge { "stale_base" } else { "awaiting_review" }
+    pemo_runner_sdk.OrchestratorSvc.complete(final_st)?
+    RecipeSummary { status: final_st, item_id: issue_key.clone(), mr_iid: pub_out.mr_iid, merged: pub_out.merged, tokens_used: generated.tokens_used }
+}

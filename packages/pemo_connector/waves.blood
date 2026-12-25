@@ -1,0 +1,278 @@
+namespace pemo_connector
+
+@derive(std.Json, Eq, Show)
+struct BranchCommitRef {
+    id: str
+}
+
+@derive(std.Json, Eq, Show)
+struct BranchResp {
+    name: str
+    commit: BranchCommitRef
+}
+
+@derive(std.Json, Eq, Show)
+struct ConfSearchResp {
+    results: Vec<pemo_core.ConfPageSummary>
+}
+
+@derive(std.Json, Eq, Show)
+struct JiraSearchResp {
+    issues: Vec<pemo_core.JiraTaskItem>
+}
+
+@derive(std.Json, Eq, Show)
+struct EmbedReqWire {
+    model: str
+    input: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+struct EmbedDataItem {
+    index: u64
+    embedding: Vec<f64>
+}
+
+@derive(std.Json, Eq, Show)
+struct EmbedUsageWire {
+    prompt_tokens: u64
+    total_tokens: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct EmbedRespWire {
+    data: Vec<EmbedDataItem>
+    usage: EmbedUsageWire
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EmbeddingsResult {
+    pub vectors: Vec<Vec<f64>>
+    pub total_tokens: u64
+    pub cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+struct RagPutBodyWire {
+    version: u64
+    chunks: Vec<pemo_core.RagChunkItem>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RagUpsertResult {
+    pub page_id: str
+    pub version: u64
+    pub chunks: u64
+}
+
+/// Returns current head SHA of branch (used for stale_base check before auto-merge; Task 14).
+pub fn gitlab_get_branch_sha(token: str, project_id: u64, branch: str) -> str needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let (st, body) = send_with_backoff("mock-gitlab", .Get, "/api/v4/projects/$project_id/repository/branches/${enc_q(branch)}", token, "", "")?
+    if st != 200 { fail pemo_core.PemoError.make(st, "upstream_error", body, st >= 500 || st == 429, 1000) }
+    let br = try { std.json.decode<BranchResp>(body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid branch JSON")
+    }
+    br.commit.id
+}
+
+/// Trivy findings read (Task 22).
+pub fn trivy_list_findings(token: str, project_id: u64) -> Vec<pemo_core.VulnFinding> needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let (st, body) = send_with_backoff("mock-trivy", .Get, "/api/v1/findings?project=$project_id", token, "", "", 1)?
+    if st != 200 { fail pemo_core.PemoError.make(st, "trivy_error", body, st >= 500 || st == 429, 1000) }
+    try { std.json.decode<Vec<pemo_core.VulnFinding>>(body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid Trivy findings JSON")
+    }
+}
+
+/// SVACE findings read (Task 22).
+pub fn svace_list_findings(token: str, project_id: u64) -> Vec<pemo_core.VulnFinding> needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let (st, body) = send_with_backoff("mock-svace", .Get, "/svace/findings?project=$project_id", token, "", "", 1)?
+    if st != 200 { fail pemo_core.PemoError.make(st, "svace_error", body, st >= 500 || st == 429, 1000) }
+    try { std.json.decode<Vec<pemo_core.VulnFinding>>(body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid SVACE findings JSON")
+    }
+}
+
+/// Confluence page search (Task 23).
+pub fn confluence_search_pages(token: str, cql: str) -> Vec<pemo_core.ConfPageSummary> needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let (st, body) = send_with_backoff("mock-confluence", .Get, "/rest/api/content/search?cql=${enc_q(cql)}", token, "", "", 1)?
+    if st != 200 { fail pemo_core.PemoError.make(st, "confluence_error", body, st >= 500 || st == 429, 1000) }
+    let parsed = try { std.json.decode<ConfSearchResp>(body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid Confluence search JSON")
+    }
+    parsed.results
+}
+
+@derive(std.Json, Eq, Show)
+struct ModelItemWire {
+    id: str
+}
+
+@derive(std.Json, Eq, Show)
+struct ModelsListRespWire {
+    data: Vec<ModelItemWire>
+}
+
+/// Lists available LLM provider models via provider-neutral `/models` (Task 33, FR-ZAI-01).
+pub fn llm_list_models(api_key: str) -> Vec<str> needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    if api_key.trim().is_empty() {
+        fail pemo_core.PemoError.make(401, "provider_auth_missing", "LLM provider API key is missing")
+    }
+    let (st, resp_body) = try {
+        send_with_backoff("mock-llm", .Get, "/models", api_key, "", "", 1)?
+    } catch {
+        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } =>
+            fail pemo_core.PemoError { status, code, message: pemo_core.redact_secret(message, api_key), retryable, retry_after_ms }
+    }
+    if st != 200 {
+        fail pemo_core.PemoError.make(st, "llm_provider_error", pemo_core.redact_secret(resp_body, api_key), st == 429 || st >= 500, 1000)
+    }
+    let dec = try { std.json.decode<ModelsListRespWire>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "invalid /models JSON")
+    }
+    let ids: Vec<str> = []
+    for m in dec.data { ids.push(m.id.clone()) }
+    ids
+}
+
+/// LLM embeddings through proxy connector with API key guard and secret redaction (Task 23, FR-L-01).
+pub fn llm_embeddings(
+    api_key: str,
+    model: str,
+    inputs: Vec<str>,
+    budget: pemo_core.Budget,
+    used_tokens: u64,
+    used_cost: f64,
+) -> EmbeddingsResult needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    if api_key.trim().is_empty() {
+        fail pemo_core.PemoError.make(401, "provider_auth_missing", "LLM provider API key is missing")
+    }
+    if used_tokens >= budget.max_tokens || used_cost >= budget.max_cost_usd {
+        fail pemo_core.PemoError.make(422, "budget_exceeded", "embedding budget exhausted")
+    }
+    let body = std.json.encode(EmbedReqWire { model: model.clone(), input: inputs.clone() })
+    let (st, resp_body) = try {
+        send_with_backoff("mock-llm", .Post, "/embeddings", api_key, "", body, 1)?
+    } catch {
+        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } =>
+            fail pemo_core.PemoError { status, code, message: pemo_core.redact_secret(message, api_key), retryable, retry_after_ms }
+    }
+    if st != 200 {
+        fail pemo_core.PemoError.make(st, "llm_provider_error", pemo_core.redact_secret(resp_body, api_key), st == 429 || st >= 500, 1000)
+    }
+    let dec = try { std.json.decode<EmbedRespWire>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "invalid embeddings JSON")
+    }
+    let cost = dec.usage.total_tokens.to_f64() * 0.00001
+    if used_tokens + dec.usage.total_tokens > budget.max_tokens || used_cost + cost > budget.max_cost_usd {
+        fail pemo_core.PemoError.make(422, "budget_exceeded", "embedding response exceeded job budget")
+    }
+    let vecs: Vec<Vec<f64>> = []
+    for d in dec.data {
+        vecs.push(d.embedding.clone())
+    }
+    EmbeddingsResult { vectors: vecs, total_tokens: dec.usage.total_tokens, cost_usd: cost }
+}
+
+/// Idempotent audited RAG document upsert (Task 23).
+pub fn rag_upsert_document(
+    mut conn: pg.Conn,
+    claims: pemo_core.JobClaims,
+    token: str,
+    key: pemo_core.IdempotencyKey,
+    page_id: str,
+    version: u64,
+    chunks: Vec<pemo_core.RagChunkItem>,
+) -> RagUpsertResult needs { std.sys.Net, std.sys.Poll, UpstreamHttp } fails { pemo_core.PemoError } {
+    enforce_permission(claims, 0, "rag_upsert")?
+    if page_id != "${claims.target.project_id}" {
+        fail pemo_core.PemoError.make(403, "permission_denied", "runner scoped to page ${claims.target.project_id} cannot upsert page $page_id")
+    }
+    let payload = std.json.encode(RagPutBodyWire { version, chunks: chunks.clone() })
+    let in_hash = pemo_core.sha256_hex("rag:$page_id:$payload")
+    match begin_action(mut conn, key, claims.job_id, "rag", "rag_upsert", claims.target.key, in_hash)? {
+        .Replay { response_json, .. } => {
+            return try { std.json.decode<RagUpsertResult>(response_json)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_action", "corrupt RAG replay JSON")
+            }
+        }
+        .Proceed | .PendingReconcile => ()
+    }
+    let (st, resp_body) = send_with_backoff("mock-rag", .Put, "/api/v1/documents/$page_id", token, key.value, payload, 1)?
+    if st != 200 {
+        fail_action(mut conn, key, "rag_upsert_failed")?
+        fail pemo_core.PemoError.make(st, "rag_upsert_failed", resp_body, st >= 500 || st == 429, 1000)
+    }
+    let res = try { std.json.decode<RagUpsertResult>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid RAG upsert response")
+    }
+    complete_action(mut conn, key, "$page_id:v$version", resp_body, 1)?
+    res
+}
+
+/// Idempotent audited RAG document deletion (Task 23 archived page cleanup).
+pub fn rag_delete_document(
+    mut conn: pg.Conn,
+    claims: pemo_core.JobClaims,
+    token: str,
+    key: pemo_core.IdempotencyKey,
+    page_id: str,
+) -> () needs { std.sys.Net, std.sys.Poll, UpstreamHttp } fails { pemo_core.PemoError } {
+    enforce_permission(claims, 0, "rag_delete")?
+    if page_id != "${claims.target.project_id}" {
+        fail pemo_core.PemoError.make(403, "permission_denied", "runner scoped to page ${claims.target.project_id} cannot delete page $page_id")
+    }
+    let in_hash = pemo_core.sha256_hex("rag-del:$page_id")
+    match begin_action(mut conn, key, claims.job_id, "rag", "rag_delete", claims.target.key, in_hash)? {
+        .Replay { .. } => return ()
+        .Proceed | .PendingReconcile => ()
+    }
+    let (st, resp_body) = send_with_backoff("mock-rag", .Delete, "/api/v1/documents/$page_id", token, key.value, "", 1)?
+    if st != 204 && st != 404 {
+        fail_action(mut conn, key, "rag_delete_failed")?
+        fail pemo_core.PemoError.make(st, "rag_delete_failed", resp_body, st >= 500 || st == 429, 1000)
+    }
+    complete_action(mut conn, key, page_id, r#"{"deleted":true}"#, 1)?
+}
+
+/// Jira backlog search & issue read & audited transition (Task 24).
+pub fn jira_search_issues(token: str, jql: str) -> Vec<pemo_core.JiraTaskItem> needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let body = "{\"jql\":${std.json.encode(jql)}}"
+    let (st, resp_body) = send_with_backoff("mock-jira", .Post, "/rest/api/2/search", token, "", body, 1)?
+    if st != 200 { fail pemo_core.PemoError.make(st, "jira_error", resp_body, st >= 500 || st == 429, 1000) }
+    let parsed = try { std.json.decode<JiraSearchResp>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid Jira search JSON")
+    }
+    parsed.issues
+}
+
+pub fn jira_get_issue(token: str, issue_key: str) -> pemo_core.JiraTaskItem needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    let (st, resp_body) = send_with_backoff("mock-jira", .Get, "/rest/api/2/issue/$issue_key", token, "", "", 1)?
+    if st != 200 { fail pemo_core.PemoError.make(st, "jira_error", resp_body, st >= 500 || st == 429, 1000) }
+    try { std.json.decode<pemo_core.JiraTaskItem>(resp_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "upstream_response_invalid", "invalid Jira issue JSON")
+    }
+}
+
+pub fn jira_transition_issue(
+    mut conn: pg.Conn,
+    claims: pemo_core.JobClaims,
+    token: str,
+    key: pemo_core.IdempotencyKey,
+    issue_key: str,
+    transition_id: str,
+) -> () needs { std.sys.Net, std.sys.Poll, UpstreamHttp } fails { pemo_core.PemoError } {
+    enforce_permission(claims, 0, "jira_transition")?
+    let payload = "{\"transition\":{\"id\":\"$transition_id\"}}"
+    let in_hash = pemo_core.sha256_hex("jira:$issue_key:$payload")
+    match begin_action(mut conn, key, claims.job_id, "jira", "jira_transition", claims.target.key, in_hash)? {
+        .Replay { .. } => return ()
+        .Proceed | .PendingReconcile => ()
+    }
+    let (st, resp_body) = send_with_backoff("mock-jira", .Post, "/rest/api/2/issue/$issue_key/transitions", token, key.value, payload, 1)?
+    if st != 204 {
+        fail_action(mut conn, key, "jira_transition_failed")?
+        fail pemo_core.PemoError.make(st, "jira_transition_failed", resp_body, st >= 500 || st == 429, 1000)
+    }
+    complete_action(mut conn, key, "$issue_key:$transition_id", r#"{"ok":true}"#, 1)?
+}

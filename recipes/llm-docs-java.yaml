@@ -1,0 +1,8 @@
+name: llm-docs-java
+language: java
+image: pemo/runner-llm-docs-java:dev
+schedule: "0 2 * * *"
+auto_merge: true
+source_paths: ["src/main/java/**", "scripts/**", "README.md"]
+output_paths: ["docs/llm/**"]
+verify: builtin_docs_check

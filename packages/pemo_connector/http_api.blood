@@ -14,6 +14,15 @@ pub struct ConnectorServerConfig {
 
 // Operation request DTOs for POST /v1/op/{operation}.
 @derive(std.Json, Eq, Show)
+pub struct OpSnapshotReq {
+    pub project_id: u64
+    pub r#ref: str = "main"
+    pub paths: str
+    pub exclude: str
+    pub max_bytes: u64 = 1_048_576
+}
+
+@derive(std.Json, Eq, Show)
 pub struct OpSourceVersionReq {
     pub project_id: u64
     pub r#ref: str = "main"
@@ -63,6 +72,58 @@ pub struct OpLlmChatReq {
     pub budget: pemo_core.Budget
     pub used_tokens: u64 = 0
     pub used_cost: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpLlmEmbedReq {
+    pub inputs: Vec<str>
+    pub budget: pemo_core.Budget
+    pub used_tokens: u64 = 0
+    pub used_cost: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpBranchShaReq {
+    pub project_id: u64
+    pub branch: str = "main"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpProjectReq {
+    pub project_id: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpConfSearchReq {
+    pub cql: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpRagUpsertReq {
+    pub page_id: str
+    pub version: u64
+    pub chunks: Vec<pemo_core.RagChunkItem>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpRagDeleteReq {
+    pub page_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpJiraSearchReq {
+    pub jql: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpJiraIssueReq {
+    pub issue_key: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpJiraTransitionReq {
+    pub issue_key: str
+    pub transition_id: str
 }
 
 fn conn_err_resp(e: pemo_core.PemoError) -> http.Response {
@@ -122,16 +183,24 @@ pub fn handle_connector_request(
 
     let op = path[7..path.len()].clone()
 
-    // Enforce connector mode isolation (`llm` serves only chat_completions; `gitlab` serves only GitLab ops).
-    if cfg.mode == "llm" && op != "chat_completions" {
+    // Enforce connector mode isolation (`llm` serves only LLM ops; `gitlab` rejects LLM ops).
+    let is_llm_op = op == "chat_completions" || op == "embeddings" || op == "llm_models"
+    if cfg.mode == "llm" && !is_llm_op {
         return conn_err_resp(pemo_core.PemoError.make(404, "not_found", "operation $op not available on llm connector"))
     }
-    if cfg.mode == "gitlab" && op == "chat_completions" {
+    if cfg.mode == "gitlab" && is_llm_op {
         return conn_err_resp(pemo_core.PemoError.make(404, "not_found", "operation $op not available on gitlab connector"))
     }
 
     // LLM Proxy connector operations (`connector-llm`).
+    if op == "llm_models" {
+        try { enforce_permission(claims, 0, "llm_models")? } catch { e => return conn_err_resp(e) }
+        let res = try { llm_list_models(cfg.llm_api_key)? } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
     if op == "chat_completions" {
+        try { enforce_permission(claims, 0, "chat_completions")? } catch { e => return conn_err_resp(e) }
         let parsed = try { std.json.decode<OpLlmChatReq>(body)? } catch {
             std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed chat_completions JSON"))
         }
@@ -150,14 +219,88 @@ pub fn handle_connector_request(
         return http.Response.json(200, res)
     }
 
+    if op == "embeddings" {
+        try { enforce_permission(claims, 0, "embeddings")? } catch { e => return conn_err_resp(e) }
+        let parsed = try { std.json.decode<OpLlmEmbedReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed embeddings JSON"))
+        }
+        let res = try {
+            llm_embeddings(cfg.llm_api_key, cfg.llm_model, parsed.inputs, parsed.budget, parsed.used_tokens, parsed.used_cost)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "get_branch_sha" {
+        let parsed = try { std.json.decode<OpBranchShaReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed get_branch_sha JSON"))
+        }
+        try { enforce_permission(claims, parsed.project_id, "get_branch_sha")? } catch { e => return conn_err_resp(e) }
+        let sha = try { gitlab_get_branch_sha(cfg.gitlab_token, parsed.project_id, parsed.branch)? } catch { e => return conn_err_resp(e) }
+        return http.Response.text(200, "{\"sha\":\"$sha\"}").with_content_type("application/json")
+    }
+
+    if op == "get_snapshot" {
+        let parsed = try { std.json.decode<OpSnapshotReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed get_snapshot JSON"))
+        }
+        try { enforce_permission(claims, parsed.project_id, "get_snapshot")? } catch { e => return conn_err_resp(e) }
+        let res = try {
+            gitlab_get_snapshot(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude, parsed.max_bytes)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "trivy_findings" {
+        let parsed = try { std.json.decode<OpProjectReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed trivy_findings JSON"))
+        }
+        try { enforce_permission(claims, parsed.project_id, "trivy_findings")? } catch { e => return conn_err_resp(e) }
+        let res = try { trivy_list_findings(cfg.gitlab_token, parsed.project_id)? } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "svace_findings" {
+        let parsed = try { std.json.decode<OpProjectReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed svace_findings JSON"))
+        }
+        try { enforce_permission(claims, parsed.project_id, "svace_findings")? } catch { e => return conn_err_resp(e) }
+        let res = try { svace_list_findings(cfg.gitlab_token, parsed.project_id)? } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "confluence_pages" {
+        try { enforce_permission(claims, 0, "confluence_pages")? } catch { e => return conn_err_resp(e) }
+        let parsed = try { std.json.decode<OpConfSearchReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed confluence_pages JSON"))
+        }
+        let res = try { confluence_search_pages(cfg.gitlab_token, parsed.cql)? } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "jira_search" {
+        try { enforce_permission(claims, 0, "jira_search")? } catch { e => return conn_err_resp(e) }
+        let parsed = try { std.json.decode<OpJiraSearchReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed jira_search JSON"))
+        }
+        let res = try { jira_search_issues(cfg.gitlab_token, parsed.jql)? } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "jira_get_issue" {
+        try { enforce_permission(claims, 0, "jira_get_issue")? } catch { e => return conn_err_resp(e) }
+        let parsed = try { std.json.decode<OpJiraIssueReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed jira_get_issue JSON"))
+        }
+        let res = try { jira_get_issue(cfg.gitlab_token, parsed.issue_key)? } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
     // GitLab connector operations (`connector-gitlab`).
     if op == "get_source_version" {
         let parsed = try { std.json.decode<OpSourceVersionReq>(body)? } catch {
             std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed get_source_version JSON"))
         }
-        if claims.sub != "orchestrator-control" {
-            try { enforce_permission(claims, parsed.project_id, "get_source_version")? } catch { e => return conn_err_resp(e) }
-        }
+        try { enforce_permission(claims, parsed.project_id, "get_source_version")? } catch { e => return conn_err_resp(e) }
         let res = try {
             gitlab_get_source_version(cfg.gitlab_token, parsed.project_id, parsed.r#ref, parsed.paths, parsed.exclude)?
         } catch { e => return conn_err_resp(e) }
@@ -210,6 +353,36 @@ pub fn handle_connector_request(
             gitlab_merge_mr(mut conn, claims, cfg.gitlab_token, key, parsed.project_id, parsed.iid)?
         } catch { e => return conn_err_resp(e) }
         return http.Response.json(200, res)
+    }
+
+    if op == "rag_upsert" {
+        let parsed = try { std.json.decode<OpRagUpsertReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed rag_upsert JSON"))
+        }
+        let res = try {
+            rag_upsert_document(mut conn, claims, cfg.gitlab_token, key, parsed.page_id, parsed.version, parsed.chunks)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.json(200, res)
+    }
+
+    if op == "rag_delete" {
+        let parsed = try { std.json.decode<OpRagDeleteReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed rag_delete JSON"))
+        }
+        try {
+            rag_delete_document(mut conn, claims, cfg.gitlab_token, key, parsed.page_id)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.text(200, r#"{"deleted":true}"#).with_content_type("application/json")
+    }
+
+    if op == "jira_transition" {
+        let parsed = try { std.json.decode<OpJiraTransitionReq>(body)? } catch {
+            std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed jira_transition JSON"))
+        }
+        try {
+            jira_transition_issue(mut conn, claims, cfg.gitlab_token, key, parsed.issue_key, parsed.transition_id)?
+        } catch { e => return conn_err_resp(e) }
+        return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
     }
 
     conn_err_resp(pemo_core.PemoError.make(404, "not_found", "unknown connector operation: $op"))

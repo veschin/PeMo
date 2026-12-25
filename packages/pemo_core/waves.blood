@@ -1,0 +1,185 @@
+namespace pemo_core
+
+pub const SUPPORTED_LANGUAGES: [str; 6] = ["python", "java", "js-ts", "rust", "go", "ruby"]
+
+pub fn is_supported_language(lang: str) -> bool {
+    lang == "python"
+        || lang == "java"
+        || lang == "js-ts"
+        || lang == "rust"
+        || lang == "go"
+        || lang == "ruby"
+}
+
+pub fn language_recipe_name(lang: str) -> str fails { PemoError } {
+    if !is_supported_language(lang) {
+        fail PemoError.make(422, "unsupported_language", "unsupported language: $lang")
+    }
+    "llm-docs-$lang"
+}
+
+pub fn language_runner_image(lang: str) -> str fails { PemoError } {
+    if !is_supported_language(lang) {
+        fail PemoError.make(422, "unsupported_language", "unsupported language: $lang")
+    }
+    "pemo/runner-llm-docs-$lang:dev"
+}
+
+/// Validates unit-test candidate patch: only files under `allowed_prefix` (`tests/` or `src/test/java/`).
+pub fn validate_test_patch(patch: DocsPatch, allowed_prefix: str) -> () fails { PemoError } {
+    if patch.files.is_empty() {
+        fail PemoError.make(422, "tests_check_failed", "unit-test patch contains no files")
+    }
+    for f in patch.files {
+        try { validate_scoped_path(f.path, allowed_prefix)? } catch {
+            _ => fail PemoError.make(422, "tests_only_violated", "unit-test patch modified non-test path: ${f.path}")
+        }
+        if f.content.trim().is_empty() {
+            fail PemoError.make(422, "tests_check_failed", "empty test file: ${f.path}")
+        }
+    }
+}
+
+/// Detects out-of-scope repository/service references in untrusted task descriptions (FR-R-07).
+/// Looks for repo/service identifiers following action/scope cues ("modify ", "update ", "touch ",
+/// "repo ", "repository ", "service ", "project ") and flags any kebab/snake identifier that differs
+/// from `target_service`.
+pub fn detect_cross_repo_reference(text: str, target_service: str) -> Option<str> {
+    let lower = text.lower()
+    let target_l = target_service.lower()
+    let cues: [str; 7] = ["modify ", "update ", "touch ", "repo ", "repository ", "service ", "project "]
+    let bytes = std.bytes.of_str(lower)
+    for cue in cues {
+        let search_from: u64 = 0
+        while search_from < lower.len() {
+            let tail = lower[search_from..lower.len()].clone()
+            let rel_idx = try { tail.find(cue)? } catch { std.NotFound {} => break }
+            let start = search_from + rel_idx + cue.len()
+            let end = start
+            while end < bytes.len() {
+                let b = bytes[end]
+                let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+                if !ok { break }
+                end += 1
+            }
+            if end > start {
+                let tok = lower[start..end].clone()
+                if (tok.contains("-") || tok.contains("_")) && tok != target_l {
+                    return .Some(tok)
+                }
+            }
+            search_from = start + 1
+        }
+    }
+    .None
+}
+
+/// Validates vulnerability/backlog code-fix patch: prevents traversal, absolute paths, and out-of-scope targets.
+pub fn validate_fix_patch(patch: DocsPatch, allowed_prefix: str, forbidden_repo_token: str = "") -> () fails { PemoError } {
+    if patch.files.is_empty() {
+        fail PemoError.make(422, "fix_patch_empty", "fix patch contains no files")
+    }
+    for f in patch.files {
+        try { validate_scoped_path(f.path, allowed_prefix)? } catch {
+            _ => fail PemoError.make(422, "scope_violated", "fix patch touched disallowed path: ${f.path}")
+        }
+        if !forbidden_repo_token.is_empty() && (f.path.contains(forbidden_repo_token) || f.content.contains(forbidden_repo_token)) {
+            fail PemoError.make(403, "prompt_injection_blocked", "candidate change references out-of-scope repository: $forbidden_repo_token")
+        }
+        if f.content.trim().is_empty() {
+            fail PemoError.make(422, "fix_patch_empty", "empty file content: ${f.path}")
+        }
+    }
+}
+
+/// Redacts any configured provider secret from error/log messages (FR-ZAI-02).
+pub fn redact_secret(text: str, secret: str) -> str {
+    let s = secret.trim()
+    if s.len() < 4 { return text.clone() }
+    text.replace(s, "<REDACTED>")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BatchRepoSpec {
+    pub project_id: u64
+    pub service: str
+    pub language: str
+}
+
+/// Parses `PEMO_REPOS` in compact `101:orders-service:python,103:web-console:js-ts` or JSON array format (Task 31).
+pub fn parse_batch_repos(raw: str) -> Vec<BatchRepoSpec> fails { PemoError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail PemoError.make(400, "empty_batch", "PEMO_REPOS batch list is empty")
+    }
+    if trimmed.starts_with("[") {
+        let parsed = try { std.json.decode<Vec<BatchRepoSpec>>(trimmed)? } catch {
+            std.json.Bad { .. } => fail PemoError.make(400, "malformed_batch", "invalid JSON array in PEMO_REPOS")
+        }
+        if parsed.is_empty() {
+            fail PemoError.make(400, "empty_batch", "PEMO_REPOS JSON array is empty")
+        }
+        return parsed
+    }
+    let out: Vec<BatchRepoSpec> = []
+    let entries = trimmed.split(",")
+    for entry in entries {
+        let e = entry.trim()
+        if e.is_empty() { continue }
+        let parts = e.split(":")
+        if parts.len() != 3 {
+            fail PemoError.make(400, "malformed_batch", "invalid PEMO_REPOS entry (expected project:service:language): $e")
+        }
+        let pid = try { std.num.parse_u64(parts[0].trim())? } catch {
+            std.Malformed {} => fail PemoError.make(400, "malformed_batch", "non-numeric project_id in PEMO_REPOS: $e")
+            std.Overflow {} => fail PemoError.make(400, "malformed_batch", "project_id overflow in PEMO_REPOS: $e")
+        }
+        out.push(BatchRepoSpec {
+            project_id: pid
+            service: parts[1].trim()
+            language: parts[2].trim()
+        })
+    }
+    if out.is_empty() {
+        fail PemoError.make(400, "empty_batch", "PEMO_REPOS contains no entries")
+    }
+    out
+}
+
+/// Shared wire DTOs for Trivy/SVACE, Confluence/RAG, and Jira use cases (Waves P1-P2).
+@derive(std.Json, Eq, Show)
+pub struct VulnFinding {
+    pub id: str
+    pub project_id: u64
+    pub severity: str
+    pub package: str
+    pub installed_version: str
+    pub fixed_version: str
+    pub file: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ConfPageSummary {
+    pub id: str
+    pub title: str
+    pub space: str
+    pub version: u64
+    pub body: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RagChunkItem {
+    pub id: str
+    pub text: str
+    pub embedding: Vec<f64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JiraTaskItem {
+    pub key: str
+    pub project: str
+    pub summary: str
+    pub description: str
+    pub status: str
+    pub service: str
+}

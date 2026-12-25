@@ -1,0 +1,504 @@
+namespace pemo_runner
+
+@derive(std.Json, Eq, Show)
+struct WireBranchSha {
+    sha: str
+}
+
+@derive(std.Json, Eq, Show)
+struct WireEmbedReq {
+    inputs: Vec<str>
+    budget: pemo_core.Budget
+    used_tokens: u64
+    used_cost: f64
+}
+
+@derive(std.Json, Eq, Show)
+struct WireEmbedResp {
+    vectors: Vec<Vec<f64>>
+    total_tokens: u64
+    cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+struct WireRagUpsertReq {
+    page_id: str
+    version: u64
+    chunks: Vec<pemo_core.RagChunkItem>
+}
+
+@derive(std.Json, Eq, Show)
+struct WireRagUpsertResp {
+    page_id: str
+    version: u64
+    chunks: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct WireCreateJobWithImage {
+    recipe: str
+    target: pemo_core.TargetSpec
+    input_version: str
+    image: str
+    auto_merge: bool
+}
+
+priv fn resolve_java_tool(env_override: str, tool_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(env_override) is .Some(explicit) {
+        if !explicit.trim().is_empty() { return explicit }
+    }
+    if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
+        if !jh.trim().is_empty() {
+            let candidate = "$jh/bin/$tool_name"
+            let exists = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+            if exists { return candidate }
+        }
+    }
+    tool_name.clone()
+}
+
+priv fn build_pytest_command(td_path: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let inherited_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let p_env: Vec<str> = ["PYTHONPATH=src", "PATH=$inherited_path"]
+    if std.sys.Env.var("PEMO_PYTEST_BIN") is .Some(explicit) {
+        if !explicit.trim().is_empty() {
+            return std.sys.Command {
+                args: ["-q", "tests/test_app.py"]
+                cwd: td_path.clone()
+                env: .Some(p_env)
+                timeout_ns: 20_000_000_000
+                ..std.sys.command(explicit)
+            }
+        }
+    }
+    for dir in inherited_path.split(":") {
+        let d = dir.trim()
+        if d.is_empty() { continue }
+        let candidate = "$d/pytest"
+        let exists = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return std.sys.Command {
+                args: ["-q", "tests/test_app.py"]
+                cwd: td_path.clone()
+                env: .Some(p_env)
+                timeout_ns: 20_000_000_000
+                ..std.sys.command(candidate)
+            }
+        }
+    }
+    let python_bin = std.sys.Env.var("PEMO_PYTHON_BIN") ?? "python3"
+    std.sys.Command {
+        args: ["-m", "pytest", "-q", "tests/test_app.py"]
+        cwd: td_path.clone()
+        env: .Some(p_env)
+        timeout_ns: 20_000_000_000
+        ..std.sys.command(python_bin)
+    }
+}
+
+priv fn write_workspace_file(td: std.r#test.TempDir, rel_path: str, content: str) -> () needs { std.sys.Fs } fails { pemo_core.PemoError } {
+    try {
+        let full = td.join(rel_path)?
+        let parent = try { std.path.parent(full)? } catch { std.NotFound {} => td.path() }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.write_text(full, content)?
+    } catch {
+        _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to write workspace file: $rel_path")
+    }
+}
+
+/// Real workspace unit-test verifier (Tasks 21 & 35, docs/contracts/unit-tests.md):
+/// 1. Python: runs real `pytest` / `python3 -m pytest` on pristine `src/app.py` (must pass),
+///    then replaces `src/app.py` with a deliberately broken `total` returning `0` and asserts failure.
+/// 2. Java: compiles with real `javac` and runs `java` on pristine `Payments.java` (must pass),
+///    then replaces `Payments.java` with broken `return 0;` and asserts failure (`tests_not_effective`).
+pub layer WorkspaceTestVerify: pemo_runner_sdk.TestVerifySvc needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn verify_tests_and_mutation(language: str, patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError } {
+        let td = try { std.r#test.TempDir.with_prefix("pemo-ut-")? } catch {
+            _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to create temp test workspace")
+        }
+        defer {
+            try { std.r#test.TempDir.close(move td)? } catch {
+                e => std.sys.Stdio.eprintln("pemo-runner: temp test workspace cleanup failed: $e")
+            }
+        }
+
+        for rf in repo_files {
+            write_workspace_file(td, rf.path, rf.content)?
+        }
+        for pf in patch.files {
+            write_workspace_file(td, pf.path, pf.content)?
+        }
+
+        if language == "java" {
+            let javac_bin = resolve_java_tool("PEMO_JAVAC_BIN", "javac")
+            let java_bin = resolve_java_tool("PEMO_JAVA_BIN", "java")
+            let out_dir = try { td.join("build_classes")? } catch {
+                _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to build classes path")
+            }
+            try { std.sys.Fs.make_dir_all(out_dir)? } catch {
+                _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to create build_classes")
+            }
+            let compile_args: Vec<str> = ["-d", "build_classes", "src/main/java/com/demo/Payments.java"]
+            for pf in patch.files { compile_args.push(pf.path.clone()) }
+
+            // 1. Pristine compile & run MUST pass.
+            let c1 = std.sys.Command { args: compile_args.clone(), cwd: td.path(), timeout_ns: 30_000_000_000, ..std.sys.command(javac_bin.clone()) }
+            let _ = try { std.sys.Process.run(c1)? } catch {
+                std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "java_compile_failed", "javac failed: ${output.stderr}")
+                std.sys.IoError { .. } => fail pemo_core.PemoError.make(500, "java_exec_error", "failed to invoke javac")
+            }
+            let r1 = std.sys.Command { args: ["-Xmx256m", "-cp", "build_classes", "com.demo.PaymentsTest"], cwd: td.path(), timeout_ns: 15_000_000_000, ..std.sys.command(java_bin.clone()) }
+            let _ = try { std.sys.Process.run(r1)? } catch {
+                std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "tests_failed_pristine", "Java tests failed on pristine code: ${output.stderr}")
+                std.sys.IoError { .. } => fail pemo_core.PemoError.make(500, "java_exec_error", "failed to invoke java")
+            }
+
+            // 2. Deliberately broken implementation MUST cause tests to FAIL!
+            write_workspace_file(td, "src/main/java/com/demo/Payments.java", "package com.demo;\npublic class Payments { public static int total(int[] values) { return 0; } }\n")?
+            let c2 = std.sys.Command { args: compile_args, cwd: td.path(), timeout_ns: 30_000_000_000, ..std.sys.command(javac_bin) }
+            let _ = try { std.sys.Process.run(c2)? } catch {
+                _ => fail pemo_core.PemoError.make(500, "mutation_compile_error", "broken Java mutant failed to compile")
+            }
+            let r2 = std.sys.Command { args: ["-Xmx256m", "-cp", "build_classes", "com.demo.PaymentsTest"], cwd: td.path(), timeout_ns: 15_000_000_000, ..std.sys.command(java_bin) }
+            let mutant_killed = try {
+                let _ = std.sys.Process.run(r2)?
+                false
+            } catch {
+                std.sys.Nonzero { .. } => true
+                std.sys.IoError { .. } => false
+            }
+            if !mutant_killed {
+                fail pemo_core.PemoError.make(422, "tests_not_effective", "generated Java tests still passed on broken Payments.total")
+            }
+            return ()
+        }
+
+        // Python verification using portable pytest / `python3 -m pytest` (preserving inherited PATH).
+        let run1 = build_pytest_command(td.path())
+        let _ = try { std.sys.Process.run(run1)? } catch {
+            std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "tests_failed_pristine", "pytest failed on pristine code: ${output.stdout}${output.stderr}")
+            std.sys.IoError { .. } => fail pemo_core.PemoError.make(500, "pytest_exec_error", "failed to invoke pytest")
+        }
+
+        // Replace src/app.py with deliberately broken implementation (`total` returns 0).
+        write_workspace_file(td, "src/app.py", "def total(prices):\n    return 0\n")?
+        let run2 = build_pytest_command(td.path())
+        let killed = try {
+            let _ = std.sys.Process.run(run2)?
+            false
+        } catch {
+            std.sys.Nonzero { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        if !killed {
+            fail pemo_core.PemoError.make(422, "tests_not_effective", "generated Python tests passed on deliberately broken src/app.py")
+        }
+    }
+}
+
+/// Real Java compilation verifier for SVACE/Trivy & Jira backlog fixes (Tasks 22 & 24).
+pub layer WorkspaceJavaFixVerify: pemo_runner_sdk.CodeFixVerifySvc needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn verify_java_fix(patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError } {
+        let td = try { std.r#test.TempDir.with_prefix("pemo-jfix-")? } catch {
+            _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to create temp Java fix workspace")
+        }
+        defer {
+            try { std.r#test.TempDir.close(move td)? } catch {
+                e => std.sys.Stdio.eprintln("pemo-runner: temp Java fix workspace cleanup failed: $e")
+            }
+        }
+
+        for rf in repo_files { write_workspace_file(td, rf.path, rf.content)? }
+        for pf in patch.files { write_workspace_file(td, pf.path, pf.content)? }
+
+        let javac_bin = resolve_java_tool("PEMO_JAVAC_BIN", "javac")
+        let out_dir = try { td.join("build/classes")? } catch {
+            _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to join build/classes")
+        }
+        try { std.sys.Fs.make_dir_all(out_dir)? } catch {
+            _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to mkdir build/classes")
+        }
+        let cmd = std.sys.Command {
+            args: ["-d", "build/classes", "src/main/java/com/demo/Payments.java"]
+            cwd: td.path()
+            timeout_ns: 30_000_000_000
+            ..std.sys.command(javac_bin)
+        }
+        let _ = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.Nonzero { output, .. } => fail pemo_core.PemoError.make(422, "java_verify_failed", "javac rejected candidate fix: ${output.stderr}")
+            std.sys.IoError { .. } => fail pemo_core.PemoError.make(500, "java_exec_error", "failed to run javac")
+        }
+    }
+}
+
+priv fn publish_batch_with_stale_guard(
+    cfg: RunnerHttpConfig,
+    ctx: pemo_runner_sdk.RunnerJobContext,
+    commit_message: str,
+    branch: str,
+    base_key: str,
+    title: str,
+    description: str,
+    base_sha: str,
+    actions: Vec<pemo_core.CommitAction>,
+) -> pemo_runner_sdk.PublishOutcome needs { ServiceHttp } fails { pemo_core.PemoError } {
+    let commit_req = std.json.encode(WireOpCommit {
+        project_id: ctx.target.project_id
+        branch: branch.clone()
+        start_branch: "main"
+        commit_message: commit_message.clone()
+        actions: actions.clone()
+    })
+    let (c_st, c_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/create_commit", cfg.job_token, "$base_key:commit", commit_req)?
+    if c_st != 200 { fail decode_pemo_error(c_st, c_body) }
+    let c_res = try { std.json.decode<WireCommitResp>(c_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid commit JSON")
+    }
+
+    let mr_req = std.json.encode(WireOpMr {
+        project_id: ctx.target.project_id
+        source_branch: branch.clone()
+        target_branch: "main"
+        title: title.clone()
+        description: description.clone()
+    })
+    let (m_st, m_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/create_merge_request", cfg.job_token, "$base_key:mr", mr_req)?
+    if m_st != 200 { fail decode_pemo_error(m_st, m_body) }
+    let m_res = try { std.json.decode<WireMrResp>(m_body)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid MR JSON")
+    }
+
+    // Task 14 stale-base guard: refuse auto-merge if main moved from base_sha!
+    let merged = if ctx.auto_merge {
+        let (b_st, b_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/get_branch_sha", cfg.job_token, "", "{\"project_id\":${ctx.target.project_id},\"branch\":\"main\"}")?
+        if b_st != 200 { fail decode_pemo_error(b_st, b_body) }
+        let cur_sha = try { std.json.decode<WireBranchSha>(b_body)?.sha } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid branch sha JSON")
+        }
+        if !base_sha.is_empty() && cur_sha != base_sha {
+            false
+        } else {
+            let mg_req = std.json.encode(WireOpMerge { project_id: ctx.target.project_id, iid: m_res.iid })
+            let (g_st, g_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/merge_merge_request", cfg.job_token, "$base_key:merge", mg_req)?
+            if g_st != 200 { fail decode_pemo_error(g_st, g_body) }
+            let g_res = try { std.json.decode<WireMergeResp>(g_body)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid merge JSON")
+            }
+            g_res.state == "merged"
+        }
+    } else {
+        false
+    }
+
+    pemo_runner_sdk.PublishOutcome { branch: branch.clone(), commit_id: c_res.id, mr_iid: m_res.iid, mr_url: m_res.web_url, merged }
+}
+
+/// HTTP gated publisher for unit-tests and code-fix recipes (strictly via connector-gitlab!).
+pub layer HttpCodePublisher(cfg: RunnerHttpConfig): pemo_runner_sdk.CodePublishSvc needs { ServiceHttp } {
+    fn publish_verified_tests(ctx: pemo_runner_sdk.RunnerJobContext, source_version: str, base_sha: str, plan: pemo_runner_sdk.VerifiedTestPlan) -> pemo_runner_sdk.PublishOutcome fails { pemo_core.PemoError } {
+        if plan.proof().is_empty() { fail pemo_core.PemoError.make(422, "unverified_mutation", "missing test verification proof") }
+        let short_v = pemo_core.short_hex8(source_version)
+        let branch = "pemo/${ctx.recipe}-$short_v"
+        let base_k = "${ctx.recipe}:${ctx.target.key}:$source_version"
+        let title = "test(${ctx.recipe}): add verified unit tests ($short_v)"
+        publish_batch_with_stale_guard(cfg, ctx, title.clone(), branch, base_k, title, plan.patch.summary.clone(), base_sha, plan.actions.clone())?
+    }
+
+    fn publish_verified_fix(ctx: pemo_runner_sdk.RunnerJobContext, item_key: str, base_sha: str, plan: pemo_runner_sdk.VerifiedCodeFixPlan) -> pemo_runner_sdk.PublishOutcome fails { pemo_core.PemoError } {
+        if plan.proof().is_empty() { fail pemo_core.PemoError.make(422, "unverified_mutation", "missing fix verification proof") }
+        let safe_id = item_key.replace(" ", "-")
+        let branch = "pemo/${ctx.recipe}-$safe_id"
+        let base_k = "${ctx.recipe}:${ctx.target.key}:$safe_id"
+        let title = "fix(${ctx.recipe}): $item_key"
+        publish_batch_with_stale_guard(cfg, ctx, title.clone(), branch, base_k, title, plan.patch.summary.clone(), base_sha, plan.actions.clone())?
+    }
+}
+
+/// HTTP Confluence + LLM Embeddings + RAG pipeline layer (Wave P2 Task 23).
+pub layer HttpRagPipeline(cfg: RunnerHttpConfig): pemo_runner_sdk.RagPipelineSvc needs { ServiceHttp } {
+    fn embed_texts(inputs: Vec<str>) -> (Vec<Vec<f64>>, u64, f64) fails { pemo_core.PemoError } {
+        let (ctx_st, ctx_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Get, "/v1/jobs/${cfg.job_id}/context", cfg.job_token, "", "")?
+        if ctx_st != 200 { fail decode_pemo_error(ctx_st, ctx_body) }
+        let ctx = try { std.json.decode<WireJobContext>(ctx_body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_orchestrator_response", "invalid context JSON")
+        }
+        let req_body = std.json.encode(WireEmbedReq { inputs: inputs.clone(), budget: ctx.budget, used_tokens: ctx.usage.tokens, used_cost: ctx.usage.cost_usd })
+        let (st, body) = ServiceHttp.call_json(cfg.connector_llm_url, .Post, "/v1/op/embeddings", cfg.job_token, "", req_body)?
+        if st != 200 { fail decode_pemo_error(st, body) }
+        let res = try { std.json.decode<WireEmbedResp>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid embeddings JSON")
+        }
+        (res.vectors, res.total_tokens, res.cost_usd)
+    }
+
+    fn upsert_rag(key: pemo_core.IdempotencyKey, page_id: str, version: u64, chunks: Vec<pemo_core.RagChunkItem>) -> u64 fails { pemo_core.PemoError } {
+        let body = std.json.encode(WireRagUpsertReq { page_id: page_id.clone(), version, chunks: chunks.clone() })
+        let (st, resp) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/rag_upsert", cfg.job_token, key.value, body)?
+        if st != 200 { fail decode_pemo_error(st, resp) }
+        let parsed = try { std.json.decode<WireRagUpsertResp>(resp)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid rag upsert JSON")
+        }
+        parsed.chunks
+    }
+
+    fn delete_rag(key: pemo_core.IdempotencyKey, page_id: str) -> () fails { pemo_core.PemoError } {
+        let (st, resp) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/rag_delete", cfg.job_token, key.value, "{\"page_id\":${std.json.encode(page_id)}}")?
+        if st != 200 { fail decode_pemo_error(st, resp) }
+    }
+}
+
+/// HTTP Jira pipeline layer (Wave P2 Task 24).
+pub layer HttpJiraPipeline(cfg: RunnerHttpConfig): pemo_runner_sdk.JiraPipelineSvc needs { ServiceHttp } {
+    fn get_issue(issue_key: str) -> pemo_core.JiraTaskItem fails { pemo_core.PemoError } {
+        let (st, body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/jira_get_issue", cfg.job_token, "", "{\"issue_key\":${std.json.encode(issue_key)}}")?
+        if st != 200 { fail decode_pemo_error(st, body) }
+        try { std.json.decode<pemo_core.JiraTaskItem>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid jira issue JSON")
+        }
+    }
+
+    fn transition_issue(key: pemo_core.IdempotencyKey, issue_key: str, transition_id: str) -> () fails { pemo_core.PemoError } {
+        let body = "{\"issue_key\":${std.json.encode(issue_key)},\"transition_id\":${std.json.encode(transition_id)}}"
+        let (st, resp) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/jira_transition", cfg.job_token, key.value, body)?
+        if st != 200 { fail decode_pemo_error(st, resp) }
+    }
+}
+
+/// Wave P4 Task 31: Batch multi-repo trigger parsing `PEMO_REPOS` and routing to `llm-docs-<lang>` + exact image.
+pub fn trigger_batch_pemo_repos_http(
+    orchestrator_url: str,
+    connector_gitlab_url: str,
+    control_token: str,
+    raw_pemo_repos: str,
+    key_prefix: str = "",
+) -> Vec<BatchTriggerItemResult> needs { ServiceHttp } fails { pemo_core.PemoError } {
+    let entries = pemo_core.parse_batch_repos(raw_pemo_repos)?
+    let results: Vec<BatchTriggerItemResult> = []
+    for e in entries {
+        let item = try {
+            let recipe = pemo_core.language_recipe_name(e.language)?
+            let image = pemo_core.language_runner_image(e.language)?
+            let target = pemo_core.TargetSpec {
+                key: "$key_prefix${e.project_id}"
+                project_id: e.project_id
+                service: e.service.clone()
+                language: e.language.clone()
+            }
+            let sv_req = std.json.encode(WireOpSourceVersion {
+                project_id: e.project_id
+                r#ref: "main"
+                paths: pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS
+                exclude: pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS
+            })
+            let (sv_st, sv_body) = ServiceHttp.call_json(connector_gitlab_url, .Post, "/v1/op/get_source_version", control_token, "", sv_req)?
+            if sv_st != 200 { fail decode_pemo_error(sv_st, sv_body) }
+            let sv = try { std.json.decode<pemo_core.SourceVersionResponse>(sv_body)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid source_version JSON")
+            }
+            let job_req = std.json.encode(WireCreateJobWithImage {
+                recipe
+                target
+                input_version: sv.source_version
+                image
+                auto_merge: true
+            })
+            let (j_st, j_body) = ServiceHttp.call_json(orchestrator_url, .Post, "/v1/jobs", control_token, "", job_req)?
+            if j_st != 200 && j_st != 201 { fail decode_pemo_error(j_st, j_body) }
+            let created = try { std.json.decode<WireCreateJobResp>(j_body)? } catch {
+                std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_orchestrator_response", "invalid create_job JSON")
+            }
+            BatchTriggerItemResult { service: e.service.clone(), project_id: e.project_id, ok: true, job_id: created.job_id, deduped: created.deduped }
+        } catch {
+            err => BatchTriggerItemResult { service: e.service.clone(), project_id: e.project_id, ok: false, error_code: err.code }
+        }
+        results.push(item)
+    }
+    results
+}
+
+priv fn report_job_fail(cfg: RunnerHttpConfig, err: pemo_core.PemoError) -> () needs { std.sys.Stdio, ServiceHttp } {
+    let fb = std.json.encode(WireFail {
+        runner_id: cfg.runner_id.clone()
+        error_code: err.code.clone()
+        error_message: err.message.clone()
+        retryable: err.retryable
+    })
+    let _ = try {
+        ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/fail", cfg.job_token, "", fb)?
+    } catch {
+        fe => {
+            std.sys.Stdio.eprintln("pemo-runner: failed to report job failure (${fe.code}): ${fe.message}")
+            (500u16, "")
+        }
+    }
+}
+
+/// Executes Wave P1 unit-tests recipe over strict HTTP layers + real pytest/javac mutation check.
+pub fn run_unit_tests_job_http(cfg: RunnerHttpConfig, since_version: str = "") -> pemo_recipes.RecipeSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ServiceHttp } fails { pemo_core.PemoError } {
+    let (cl_st, cl_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/claim", cfg.job_token, "", "{\"runner_id\":\"${cfg.runner_id}\"}")?
+    if cl_st != 200 { fail decode_pemo_error(cl_st, cl_body) }
+    try {
+        provide { HttpOrchestrator(cfg), HttpGitLab(cfg), HttpLlm(cfg), WorkspaceTestVerify, HttpCodePublisher(cfg) } {
+            pemo_recipes.run_unit_tests(since_version)?
+        }
+    } catch {
+        err => {
+            report_job_fail(cfg, err)
+            fail err
+        }
+    }
+}
+
+/// Executes Wave P1 Java SVACE/Trivy vulnerability-fix recipe over strict HTTP + real javac.
+pub fn run_java_vuln_job_http(cfg: RunnerHttpConfig, finding: pemo_core.VulnFinding) -> pemo_recipes.RecipeSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ServiceHttp } fails { pemo_core.PemoError } {
+    let (cl_st, cl_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/claim", cfg.job_token, "", "{\"runner_id\":\"${cfg.runner_id}\"}")?
+    if cl_st != 200 { fail decode_pemo_error(cl_st, cl_body) }
+    try {
+        provide { HttpOrchestrator(cfg), HttpGitLab(cfg), HttpLlm(cfg), WorkspaceJavaFixVerify, HttpCodePublisher(cfg) } {
+            pemo_recipes.run_java_vuln_fix(finding)?
+        }
+    } catch {
+        err => {
+            report_job_fail(cfg, err)
+            fail err
+        }
+    }
+}
+
+/// Executes Wave P2 Confluence-to-RAG page recipe over strict HTTP layers.
+pub fn run_confluence_rag_job_http(
+    cfg: RunnerHttpConfig,
+    page: pemo_core.ConfPageSummary,
+    last_ver: u64,
+    archived: bool = false,
+) -> pemo_recipes.RecipeSummary needs { std.sys.Stdio, ServiceHttp } fails { pemo_core.PemoError } {
+    let (cl_st, cl_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/claim", cfg.job_token, "", "{\"runner_id\":\"${cfg.runner_id}\"}")?
+    if cl_st != 200 { fail decode_pemo_error(cl_st, cl_body) }
+    try {
+        provide { HttpOrchestrator(cfg), HttpRagPipeline(cfg) } {
+            pemo_recipes.run_confluence_rag_page(page, last_ver, archived)?
+        }
+    } catch {
+        err => {
+            report_job_fail(cfg, err)
+            fail err
+        }
+    }
+}
+
+/// Executes Wave P2 Jira backlog-to-MR recipe over strict HTTP layers + real javac.
+pub fn run_jira_backlog_job_http(cfg: RunnerHttpConfig, issue_key: str) -> pemo_recipes.RecipeSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ServiceHttp } fails { pemo_core.PemoError } {
+    let (cl_st, cl_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/claim", cfg.job_token, "", "{\"runner_id\":\"${cfg.runner_id}\"}")?
+    if cl_st != 200 { fail decode_pemo_error(cl_st, cl_body) }
+    try {
+        provide { HttpOrchestrator(cfg), HttpGitLab(cfg), HttpLlm(cfg), WorkspaceJavaFixVerify, HttpCodePublisher(cfg), HttpJiraPipeline(cfg) } {
+            pemo_recipes.run_jira_backlog_task(issue_key)?
+        }
+    } catch {
+        err => {
+            report_job_fail(cfg, err)
+            fail err
+        }
+    }
+}

@@ -290,7 +290,7 @@ pub layer HttpGitLab(cfg: RunnerHttpConfig): pemo_runner_sdk.GitLabSvc needs { S
         }
     }
 
-    fn publish_verified(ctx: pemo_runner_sdk.RunnerJobContext, source_version: str, plan: pemo_runner_sdk.VerifiedDocsPlan) -> pemo_runner_sdk.PublishOutcome fails { pemo_core.PemoError } {
+    fn publish_verified(ctx: pemo_runner_sdk.RunnerJobContext, source_version: str, base_sha: str, plan: pemo_runner_sdk.VerifiedDocsPlan) -> pemo_runner_sdk.PublishOutcome fails { pemo_core.PemoError } {
         if plan.proof().is_empty() {
             fail pemo_core.PemoError.make(422, "unverified_mutation", "missing verification proof")
         }
@@ -298,52 +298,17 @@ pub layer HttpGitLab(cfg: RunnerHttpConfig): pemo_runner_sdk.GitLabSvc needs { S
         let short_ver = pemo_core.short_hex8(source_version)
         let branch = "pemo/$prefix-$short_ver"
         let base_key = "$prefix:${ctx.target.key}:$source_version"
-
-        let commit_req = std.json.encode(WireOpCommit {
-            project_id: ctx.target.project_id
-            branch: branch.clone()
-            start_branch: "main"
-            commit_message: "docs($prefix): refresh docs/llm for $short_ver"
-            actions: plan.actions.clone()
-        })
-        let (c_st, c_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/create_commit", cfg.job_token, "$base_key:commit", commit_req)?
-        if c_st != 200 { fail decode_pemo_error(c_st, c_body) }
-        let c_res = try { std.json.decode<WireCommitResp>(c_body)? } catch {
-            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid commit JSON")
-        }
-
-        let mr_req = std.json.encode(WireOpMr {
-            project_id: ctx.target.project_id
-            source_branch: branch.clone()
-            target_branch: "main"
-            title: "docs($prefix): refresh docs/llm ($short_ver)"
-            description: plan.patch.summary.clone()
-        })
-        let (m_st, m_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/create_merge_request", cfg.job_token, "$base_key:mr", mr_req)?
-        if m_st != 200 { fail decode_pemo_error(m_st, m_body) }
-        let m_res = try { std.json.decode<WireMrResp>(m_body)? } catch {
-            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid MR JSON")
-        }
-
-        let merged = if ctx.auto_merge {
-            let mg_req = std.json.encode(WireOpMerge { project_id: ctx.target.project_id, iid: m_res.iid })
-            let (g_st, g_body) = ServiceHttp.call_json(cfg.connector_gitlab_url, .Post, "/v1/op/merge_merge_request", cfg.job_token, "$base_key:merge", mg_req)?
-            if g_st != 200 { fail decode_pemo_error(g_st, g_body) }
-            let g_res = try { std.json.decode<WireMergeResp>(g_body)? } catch {
-                std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid merge JSON")
-            }
-            g_res.state == "merged"
-        } else {
-            false
-        }
-
-        pemo_runner_sdk.PublishOutcome {
-            branch
-            commit_id: c_res.id
-            mr_iid: m_res.iid
-            mr_url: m_res.web_url
-            merged
-        }
+        publish_batch_with_stale_guard(
+            cfg,
+            ctx,
+            "docs($prefix): refresh docs/llm for $short_ver",
+            branch,
+            base_key,
+            "docs($prefix): refresh docs/llm ($short_ver)",
+            plan.patch.summary.clone(),
+            base_sha,
+            plan.actions.clone(),
+        )?
     }
 }
 
@@ -380,13 +345,15 @@ pub layer HttpLlm(cfg: RunnerHttpConfig): pemo_runner_sdk.LlmSvc needs { Service
 /// Real workspace verifier (docs/contracts/llm-docs.md):
 /// materializes candidate docs files + scripts/check_docs.py into an isolated temp workspace
 /// and executes `python3 scripts/check_docs.py` when present!
-pub layer WorkspaceVerify: pemo_runner_sdk.VerifySvc needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub layer WorkspaceVerify: pemo_runner_sdk.VerifySvc needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     fn run_repo_docs_check(patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError } {
         let td = try { std.r#test.TempDir.with_prefix("pemo-verify-")? } catch {
             _ => fail pemo_core.PemoError.make(500, "workspace_error", "failed to create isolated verification workspace")
         }
         defer {
-            try { std.r#test.TempDir.close(move td)? } catch { _ => () }
+            try { std.r#test.TempDir.close(move td)? } catch {
+                e => std.sys.Stdio.eprintln("pemo-runner: temp workspace cleanup failed: $e")
+            }
         }
         let has_script = false
         for rf in repo_files {
@@ -445,22 +412,9 @@ pub fn run_llm_docs_job_http(
             pemo_recipe_llm_docs.execute(pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, since_version)?
         }
     } catch {
-        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } => {
-            let fail_body = std.json.encode(WireFail {
-                runner_id: cfg.runner_id.clone()
-                error_code: code.clone()
-                error_message: message.clone()
-                retryable
-            })
-            let _ = try {
-                ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/fail", cfg.job_token, "", fail_body)?
-            } catch {
-                fe => {
-                    std.sys.Stdio.eprintln("pemo-runner: fail report error (${fe.code}): ${fe.message}")
-                    (500u16, "")
-                }
-            }
-            fail pemo_core.PemoError { status, code, message, retryable, retry_after_ms }
+        err => {
+            report_job_fail(cfg, err)
+            fail err
         }
     }
 }
@@ -520,35 +474,4 @@ pub struct BatchTriggerItemResult {
     pub job_id: str = ""
     pub deduped: bool = false
     pub error_code: str = ""
-}
-
-/// Batch multi-repo HTTP trigger with per-repository isolation (FR-BL-01, FR-BL-04, FR-BL-05).
-pub fn trigger_batch_http(
-    orchestrator_url: str,
-    connector_gitlab_url: str,
-    control_token: str,
-    targets: Vec<pemo_core.TargetSpec>,
-) -> Vec<BatchTriggerItemResult> needs { ServiceHttp } {
-    let results: Vec<BatchTriggerItemResult> = []
-    for t in targets {
-        let one = try {
-            let r = trigger_llm_docs_http(orchestrator_url, connector_gitlab_url, control_token, t)?
-            BatchTriggerItemResult {
-                service: t.service.clone()
-                project_id: t.project_id
-                ok: true
-                job_id: r.job_id
-                deduped: r.deduped
-            }
-        } catch {
-            e => BatchTriggerItemResult {
-                service: t.service.clone()
-                project_id: t.project_id
-                ok: false
-                error_code: e.code
-            }
-        }
-        results.push(one)
-    }
-    results
 }

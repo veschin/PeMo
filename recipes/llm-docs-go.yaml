@@ -1,0 +1,8 @@
+name: llm-docs-go
+language: go
+image: pemo/runner-llm-docs-go:dev
+schedule: "0 2 * * *"
+auto_merge: true
+source_paths: ["internal/**", "cmd/**", "README.md"]
+output_paths: ["docs/llm/**"]
+verify: builtin_docs_check

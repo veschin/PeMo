@@ -99,6 +99,9 @@ pub struct MockState {
     pub next_commit_seq: u64
     pub fault_gitlab_once: bool
     pub fault_llm_once: bool
+    pub fault_jira_once: bool
+    pub fault_confluence_once: bool
+    pub fault_trivy_once: bool
 }
 
 fn make_orders_files() -> Vec<pemo_core.ExistingFile> {
@@ -238,6 +241,9 @@ pub fn MockState.fixtures() -> MockState {
         next_commit_seq: 1
         fault_gitlab_once: false
         fault_llm_once: false
+        fault_jira_once: false
+        fault_confluence_once: false
+        fault_trivy_once: false
     }
 }
 

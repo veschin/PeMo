@@ -1,0 +1,115 @@
+namespace pemo_recipes
+
+@derive(std.Json, Eq, Show)
+pub struct RecipeSummary {
+    pub status: str
+    pub item_id: str
+    pub mr_iid: u64 = 0
+    pub merged: bool = false
+    pub tokens_used: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+struct DeltaStepOut {
+    base_sha: str
+    source_version: str
+    files: Vec<pemo_core.DeltaFile>
+    existing: Vec<pemo_core.ExistingFile>
+}
+
+@derive(std.Json, Eq, Show)
+struct PatchStepOut {
+    patch: pemo_core.DocsPatch
+    tokens_used: u64
+    cost_usd: f64
+}
+
+/// Pure isolated unit-test generator recipe (Wave P1 Task 21 & Wave P5 Task 35; caps: []).
+/// Supports Python (`tests/`) and Java (`src/test/java/`), enforces mutation effectiveness
+/// (`tests_not_effective`), sealed `VerifiedTestPlan`, and exact NFR-RW-01 request budgets.
+pub fn run_unit_tests(since_version: str = "") -> RecipeSummary needs {
+    pemo_runner_sdk.OrchestratorSvc,
+    pemo_runner_sdk.GitLabSvc,
+    pemo_runner_sdk.LlmSvc,
+    pemo_runner_sdk.TestVerifySvc,
+    pemo_runner_sdk.CodePublishSvc,
+} fails { pemo_core.PemoError } {
+    let ctx = pemo_runner_sdk.OrchestratorSvc.get_context()?
+    pemo_runner_sdk.OrchestratorSvc.heartbeat()?
+
+    let is_java = ctx.target.language == "java" || ctx.recipe == "unit-tests-java"
+    let src_paths = if is_java { "src/main/java/**" } else { "src/**" }
+    let test_prefix = if is_java { "src/test/java/" } else { "tests/" }
+    let test_glob = if is_java { "src/test/java/**" } else { "tests/**" }
+
+    // Step 1: analyze (1 batch get_delta, 0 get_file).
+    let an_in = pemo_core.sha256_hex("ut-analyze:${ctx.target.project_id}:${ctx.input_version}:$since_version")
+    let analyzed = if pemo_runner_sdk.find_completed_step(ctx.steps, "analyze", an_in)? is .Some(saved) {
+        try { std.json.decode<DeltaStepOut>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid analyze step")
+        }
+    } else {
+        let d = pemo_runner_sdk.GitLabSvc.get_delta(ctx.target.project_id, "main", since_version, src_paths, test_glob, test_glob)?
+        let out = DeltaStepOut { base_sha: d.base_sha, source_version: d.source_version, files: d.files, existing: d.existing }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("analyze", 1, an_in, "completed", std.json.encode(out), 0, 0.0)?
+        out
+    }
+
+    if analyzed.files.is_empty() {
+        pemo_runner_sdk.OrchestratorSvc.complete("noop")?
+        return RecipeSummary { status: "noop", item_id: analyzed.source_version }
+    }
+
+    // Step 2: generate (actual changed source content in prompt; zero fixture markers).
+    let gen_in = pemo_core.sha256_hex("ut-generate:${analyzed.source_version}:${analyzed.base_sha}")
+    let generated = if pemo_runner_sdk.find_completed_step(ctx.steps, "generate", gen_in)? is .Some(saved) {
+        try { std.json.decode<PatchStepOut>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid generate step")
+        }
+    } else {
+        let prompt = "Generate unit tests under $test_prefix for service ${ctx.target.service} (${ctx.target.language}).\n"
+        prompt.push("Return strict JSON {\"files\":[{\"path\":\"$test_prefix...\",\"content\":\"...\"}],\"summary\":\"...\"}.\n")
+        for f in analyzed.files {
+            prompt.push("\n--- SOURCE: ${f.path} ---\n")
+            prompt.push(f.content)
+            prompt.push("\n")
+        }
+        let comp = pemo_runner_sdk.LlmSvc.chat("Emit strict JSON unit tests only.", prompt, "low")?
+        let patch = try { std.json.decode<pemo_core.DocsPatch>(comp.content)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(422, "malformed_model_output", "LLM did not return valid DocsPatch JSON")
+        }
+        let out = PatchStepOut { patch, tokens_used: comp.total_tokens, cost_usd: comp.cost_usd }
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("generate", 2, gen_in, "completed", std.json.encode(out), comp.total_tokens, comp.cost_usd)?
+        out
+    }
+
+    // Step 3: verify (scope check + pristine pass + broken-code fail -> sealed VerifiedTestPlan).
+    let lang = if is_java { "java" } else { "python" }
+    let ver_in = pemo_core.sha256_hex("ut-verify:${std.json.encode(generated.patch)}")
+    let verified = pemo_runner_sdk.verify_unit_tests_plan(lang, test_prefix, generated.patch, analyzed.files, analyzed.existing)?
+    if pemo_runner_sdk.find_completed_step(ctx.steps, "verify", ver_in)? is .None {
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("verify", 3, ver_in, "completed", "{\"proof\":\"${verified.proof()}\"}", 0, 0.0)?
+    }
+
+    // Step 4: publish (requires sealed VerifiedTestPlan).
+    let pub_in = pemo_core.sha256_hex("ut-publish:${analyzed.source_version}:${verified.proof()}")
+    let pub_out = if pemo_runner_sdk.find_completed_step(ctx.steps, "publish", pub_in)? is .Some(saved) {
+        try { std.json.decode<pemo_runner_sdk.PublishOutcome>(saved)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(500, "corrupt_step", "invalid publish step")
+        }
+    } else {
+        let outcome = pemo_runner_sdk.CodePublishSvc.publish_verified_tests(ctx, analyzed.source_version, analyzed.base_sha, verified)?
+        let _ = pemo_runner_sdk.OrchestratorSvc.save_step("publish", 4, pub_in, "completed", std.json.encode(outcome), 0, 0.0)?
+        outcome
+    }
+
+    let final_st = if pub_out.merged { "completed" } else if ctx.auto_merge { "stale_base" } else { "awaiting_review" }
+    pemo_runner_sdk.OrchestratorSvc.complete(final_st)?
+    RecipeSummary {
+        status: final_st
+        item_id: analyzed.source_version
+        mr_iid: pub_out.mr_iid
+        merged: pub_out.merged
+        tokens_used: generated.tokens_used
+    }
+}

@@ -29,6 +29,46 @@ pub fn main() -> u8 {
             return 0
         }
 
+        if mode == "sync" {
+            let db_url = std.sys.Env.var("PEMO_DATABASE_URL") ?? "postgres://pemo:pemo@127.0.0.1:15432/pemo?sslmode=disable"
+            let gl_url = std.sys.Env.var("PEMO_GITLAB_URL") ?? "http://127.0.0.1:18080"
+            let gl_tok = std.sys.Env.var("PEMO_GITLAB_TOKEN") ?? pemo_core.FIXTURE_TOKEN
+            let project_s = std.sys.Env.var("PEMO_SYNC_PROJECT_ID") ?? "101"
+            let pid = try { std.num.parse_u64(project_s)? } catch {
+                std.Malformed {} => 101u64
+                std.Overflow {} => 101u64
+            }
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            let ok = try {
+                provide { http.DnsLookup, http.ClientFetch(fetch_cfg), UpstreamHttp.FromBaseUrl(gl_url), SyncCheckpoint.Noop } {
+                    let sha = gitlab_get_branch_sha(gl_tok, pid, "main")?
+                    let conn = connect_pg_conn(db_url)?
+                    defer pg.Conn.close(move conn)
+                    let out = run_atomic_sync(
+                        mut conn,
+                        "gitlab",
+                        1,
+                        "facts.gitlab_repository",
+                        sha.clone(),
+                        [SyncFactItem {
+                            entity_key: "$pid"
+                            version_hash: sha.clone()
+                            payload_json: "{\"project_id\":$pid,\"default_branch\":\"main\",\"head_sha\":\"$sha\"}"
+                        }],
+                        false,
+                    )?
+                    std.sys.Stdio.eprintln("pemo-connector sync ok run_id=${out.run_id} new=${out.items_new} changed=${out.items_changed}")
+                    true
+                }
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("pemo-connector sync error (${e.code}): ${e.message}")
+                    false
+                }
+            }
+            return if ok { 0 } else { 1 }
+        }
+
         // Real HTTP connector server for `gitlab` or `llm` mode (FR-C-05, FR-L-01).
         let port_str = std.sys.Env.var("PEMO_CONNECTOR_PORT") ?? "8080"
         let port = try { std.num.parse_u64(port_str)?.to_u16() } catch {
@@ -40,7 +80,14 @@ pub fn main() -> u8 {
         let gl_url = std.sys.Env.var("PEMO_GITLAB_URL") ?? "http://127.0.0.1:18080"
         let gl_tok = if mode == "gitlab" { std.sys.Env.var("PEMO_GITLAB_TOKEN") ?? pemo_core.FIXTURE_TOKEN } else { "" }
         let llm_url = std.sys.Env.var("PEMO_LLM_BASE_URL") ?? "http://127.0.0.1:18080"
-        let llm_key = if mode == "llm" { std.sys.Env.var("PEMO_LLM_API_KEY") ?? "" } else { "" }
+        let llm_key = if mode == "llm" {
+            std.sys.Env.var("PEMO_LLM_API_KEY") ?? (std.sys.Env.var("ZAI_API_KEY") ?? "")
+        } else { "" }
+        let require_key = (std.sys.Env.var("PEMO_LLM_REQUIRE_KEY") ?? "0") == "1"
+        if mode == "llm" && require_key && llm_key.trim().is_empty() {
+            std.sys.Stdio.eprintln("pemo-connector: provider_auth_missing (PEMO_LLM_API_KEY / ZAI_API_KEY not configured)")
+            return 1
+        }
         let llm_model = std.sys.Env.var("PEMO_LLM_MODEL") ?? "pemo-chat"
 
         let upstream_base = if mode == "llm" { llm_url } else { gl_url }

@@ -186,10 +186,17 @@ test "bad path + happy path: permissions, idempotency conflict, crash reconcilia
         let over = try { gitlab_get_snapshot(pemo_core.FIXTURE_TOKEN, 101, "main", "src/**", "docs/llm/**", 10)? }
         assert over.is_err()
 
-        // Verify URL joining strips duplicate /v1 prefix for OpenAI-compatible base URLs.
+        // Verify URL joining works for OpenAI `/v1`, ZAI `/v4`, and raw base URLs (FR-ZAI-01, Task 33).
         assert join_upstream_url("http://mock-llm:8080/v1", "/v1/chat/completions") == "http://mock-llm:8080/v1/chat/completions"
         assert join_upstream_url("http://mock-llm:8080/v1/", "/v1/chat/completions") == "http://mock-llm:8080/v1/chat/completions"
+        assert join_upstream_url("https://api.z.ai/api/coding/paas/v4", "/chat/completions") == "https://api.z.ai/api/coding/paas/v4/chat/completions"
+        assert join_upstream_url("https://api.z.ai/api/coding/paas/v4", "/v1/chat/completions") == "https://api.z.ai/api/coding/paas/v4/chat/completions"
+        assert join_upstream_url("https://api.z.ai/api/coding/paas/v4", "/models") == "https://api.z.ai/api/coding/paas/v4/models"
         assert join_upstream_url("http://mock-gitlab:8080", "/api/v4/version") == "http://mock-gitlab:8080/api/v4/version"
+
+        // Provider-neutral `/models` check via mock-llm.
+        let models = llm_list_models(pemo_core.FIXTURE_TOKEN)?
+        assert !models.is_empty()
 
         // Bad path: missing LLM API key returns provider_auth_missing (FR-ZAI-02).
         let no_key = try {
@@ -219,5 +226,35 @@ test "bad path + happy path: permissions, idempotency conflict, crash reconcilia
         )?
         let reconciled = gitlab_create_merge_request(mut conn, claims, pemo_core.FIXTURE_TOKEN, k_rec, 101, "pemo/test-branch", "main", "Docs update", "desc")?
         assert reconciled.iid == mr1.iid
+    }
+}
+
+test "ZAI live provider smoke (gated by PEMO_REAL_LLM=1; FR-ZAI-01)" {
+    provide { std.sys.Host } {
+        let enabled = (std.sys.Env.var("PEMO_REAL_LLM") ?? "0") == "1"
+        if !enabled {
+            // Live external provider test stays skipped unless explicitly opted in (FR-ZAI-01).
+            return ()
+        }
+        let api_key = std.sys.Env.var("PEMO_LLM_API_KEY") ?? (std.sys.Env.var("ZAI_API_KEY") ?? "")
+        assert !api_key.trim().is_empty()
+        let base_url = std.sys.Env.var("PEMO_LLM_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4"
+        let model = std.sys.Env.var("PEMO_LLM_MODEL") ?? "glm-5.3-flash"
+        let fetch_cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg), UpstreamHttp.FromBaseUrl(base_url) } {
+            let models = llm_list_models(api_key)?
+            assert !models.is_empty()
+            let res = llm_chat_completions(
+                api_key,
+                model,
+                "Reply with a single word OK.",
+                "Ping",
+                "low",
+                pemo_core.Budget { max_tokens: 1024, max_cost_usd: 0.1 },
+                0,
+                0.0,
+            )?
+            assert !res.content.trim().is_empty()
+        }
     }
 }

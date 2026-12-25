@@ -67,7 +67,7 @@ pub service OrchestratorSvc {
 /// Raw unverified commit/MR/merge methods are NOT exposed to recipes (FR-R-13, FR-BLD-03).
 pub service GitLabSvc {
     fn get_delta(project_id: u64, ref_name: str, since: str, paths: str, exclude: str, existing: str) -> pemo_core.DeltaResponse fails { pemo_core.PemoError }
-    fn publish_verified(ctx: RunnerJobContext, source_version: str, plan: VerifiedDocsPlan) -> PublishOutcome fails { pemo_core.PemoError }
+    fn publish_verified(ctx: RunnerJobContext, source_version: str, base_sha: str, plan: VerifiedDocsPlan) -> PublishOutcome fails { pemo_core.PemoError }
 }
 
 /// Pure LLM Proxy Connector effect service (FR-L-01..FR-L-04).

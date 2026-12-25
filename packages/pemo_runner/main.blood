@@ -43,20 +43,18 @@ pub fn main() -> u8 {
 
             if mode == "batch" {
                 let ctrl_tok = std.sys.Env.var("PEMO_JOB_TOKEN") ?? ""
-                let res = trigger_batch_http(
-                    orch_url,
-                    gl_url,
-                    ctrl_tok,
-                    [
-                        pemo_core.TargetSpec { key: "orders-service", project_id: 101, service: "orders-service", language: "python" }
-                        pemo_core.TargetSpec { key: "web-console", project_id: 103, service: "web-console", language: "js-ts" }
-                    ],
-                )
+                let raw_repos = std.sys.Env.var("PEMO_REPOS") ?? "101:orders-service:python,103:web-console:js-ts"
+                let res = try { trigger_batch_pemo_repos_http(orch_url, gl_url, ctrl_tok, raw_repos)? } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("pemo-runner batch error (${e.code}): ${e.message}")
+                        return 1
+                    }
+                }
                 std.sys.Stdio.eprintln("batch triggered ${res.len()} repos")
                 return 0
             }
 
-            if mode == "run" {
+            if mode == "run" || mode == "unit-tests" || mode == "java-vuln" || mode == "confluence-rag" || mode == "jira-backlog" {
                 let job_id = std.sys.Env.var("PEMO_JOB_ID") ?? ""
                 let job_token = std.sys.Env.var("PEMO_JOB_TOKEN") ?? ""
                 let runner_id = std.sys.Env.var("PEMO_RUNNER_ID") ?? "runner-cli"
@@ -68,13 +66,73 @@ pub fn main() -> u8 {
                     connector_gitlab_url: gl_url
                     connector_llm_url: llm_url
                 }
-                let sum = try { run_llm_docs_job_http(cfg)? } catch {
+                if mode == "run" {
+                    let sum = try { run_llm_docs_job_http(cfg)? } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("pemo-runner job error (${e.code}): ${e.message}")
+                            return 1
+                        }
+                    }
+                    std.sys.Stdio.eprintln("completed status=${sum.status} mr=${sum.mr_iid} merged=${sum.merged}")
+                    return 0
+                }
+                if mode == "unit-tests" {
+                    let sum = try { run_unit_tests_job_http(cfg)? } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("pemo-runner unit-tests error (${e.code}): ${e.message}")
+                            return 1
+                        }
+                    }
+                    std.sys.Stdio.eprintln("unit-tests status=${sum.status} mr=${sum.mr_iid} merged=${sum.merged}")
+                    return 0
+                }
+                if mode == "java-vuln" {
+                    let raw_finding = std.sys.Env.var("PEMO_VULN_FINDING_JSON") ?? ""
+                    let finding = try { std.json.decode<pemo_core.VulnFinding>(raw_finding)? } catch {
+                        std.json.Bad { .. } => {
+                            std.sys.Stdio.eprintln("pemo-runner java-vuln error: invalid PEMO_VULN_FINDING_JSON")
+                            return 1
+                        }
+                    }
+                    let sum = try { run_java_vuln_job_http(cfg, finding)? } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("pemo-runner java-vuln error (${e.code}): ${e.message}")
+                            return 1
+                        }
+                    }
+                    std.sys.Stdio.eprintln("java-vuln status=${sum.status} mr=${sum.mr_iid} merged=${sum.merged}")
+                    return 0
+                }
+                if mode == "confluence-rag" {
+                    let raw_page = std.sys.Env.var("PEMO_CONFLUENCE_PAGE_JSON") ?? ""
+                    let page = try { std.json.decode<pemo_core.ConfPageSummary>(raw_page)? } catch {
+                        std.json.Bad { .. } => {
+                            std.sys.Stdio.eprintln("pemo-runner confluence-rag error: invalid PEMO_CONFLUENCE_PAGE_JSON")
+                            return 1
+                        }
+                    }
+                    let last_ver = try { std.num.parse_u64(std.sys.Env.var("PEMO_LAST_INDEXED_VERSION") ?? "0")? } catch {
+                        std.Malformed {} => 0u64
+                        std.Overflow {} => 0u64
+                    }
+                    let archived = (std.sys.Env.var("PEMO_PAGE_ARCHIVED") ?? "0") == "1"
+                    let sum = try { run_confluence_rag_job_http(cfg, page, last_ver, archived)? } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("pemo-runner confluence-rag error (${e.code}): ${e.message}")
+                            return 1
+                        }
+                    }
+                    std.sys.Stdio.eprintln("confluence-rag status=${sum.status} item=${sum.item_id} tokens=${sum.tokens_used}")
+                    return 0
+                }
+                let issue_key = std.sys.Env.var("PEMO_JIRA_ISSUE_KEY") ?? ""
+                let sum = try { run_jira_backlog_job_http(cfg, issue_key)? } catch {
                     e => {
-                        std.sys.Stdio.eprintln("pemo-runner job error (${e.code}): ${e.message}")
+                        std.sys.Stdio.eprintln("pemo-runner jira-backlog error (${e.code}): ${e.message}")
                         return 1
                     }
                 }
-                std.sys.Stdio.eprintln("completed status=${sum.status} mr=${sum.mr_iid} merged=${sum.merged}")
+                std.sys.Stdio.eprintln("jira-backlog status=${sum.status} item=${sum.item_id} mr=${sum.mr_iid}")
                 return 0
             }
         }

@@ -1,0 +1,8 @@
+name: llm-docs-rust
+language: rust
+image: pemo/runner-llm-docs-rust:dev
+schedule: "0 2 * * *"
+auto_merge: true
+source_paths: ["src/**", "README.md"]
+output_paths: ["docs/llm/**"]
+verify: builtin_docs_check

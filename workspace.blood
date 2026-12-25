@@ -7,6 +7,7 @@ Workspace {
         "packages/pemo_connector"
         "packages/pemo_runner_sdk"
         "packages/pemo_recipe_llm_docs"
+        "packages/pemo_recipes"
         "packages/pemo_runner"
         "packages/pemo_e2e"
     ]

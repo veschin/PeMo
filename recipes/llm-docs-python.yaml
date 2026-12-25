@@ -1,0 +1,8 @@
+name: llm-docs-python
+language: python
+image: pemo/runner-llm-docs-python:dev
+schedule: "0 2 * * *"
+auto_merge: true
+source_paths: ["src/**", "scripts/**", "README.md"]
+output_paths: ["docs/llm/**"]
+verify: builtin_docs_check

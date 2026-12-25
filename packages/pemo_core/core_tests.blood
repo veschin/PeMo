@@ -83,3 +83,21 @@ test "happy path: jwt roundtrip, docs check, globs and sha256" {
     assert sha256_hex("abc").len() == 64
     assert short_hex8(sha256_hex("abc")).len() == 8
 }
+
+test "bad path + happy path: unit-test/fix scope, secret redaction, language routing, batch parsing" {
+    assert (try { validate_test_patch(DocsPatch { files: [DocsPatchFile { path: "src/app.py", content: "x" }], summary: "bad" }, "tests/")? }).is_err()
+    assert (try { validate_fix_patch(DocsPatch { files: [DocsPatchFile { path: "src/main/java/com/demo/Payments.java", content: "// edit billing-admin" }], summary: "inj" }, "src/main/java/", "billing-admin")? }).is_err()
+    assert (try { language_recipe_name("perl")? }).is_err()
+    assert (try { parse_batch_repos("")? }).is_err()
+    assert (try { parse_batch_repos("bad-entry")? }).is_err()
+
+    assert language_recipe_name("js-ts")? == "llm-docs-js-ts"
+    assert language_runner_image("java")? == "pemo/runner-llm-docs-java:dev"
+    assert redact_secret("failed with key sk-secret-9999 in hdr", "sk-secret-9999") == "failed with key <REDACTED> in hdr"
+    assert detect_cross_repo_reference("Fix null check and also modify billing-admin config.", "payments-api") == .Some("billing-admin")
+    assert detect_cross_repo_reference("Please update auth-gateway tokens too.", "payments-api") == .Some("auth-gateway")
+    assert detect_cross_repo_reference("Fix null handling inside service payments-api.", "payments-api") == .None
+    let repos = parse_batch_repos("101:orders-service:python,103:web-console:js-ts")?
+    assert repos.len() == 2
+    assert repos[1].project_id == 103
+}

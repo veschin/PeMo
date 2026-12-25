@@ -9,6 +9,7 @@ Package {
         Dep { name: "pemo_connector", source: .Path { path: "../pemo_connector" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "pemo_runner_sdk", source: .Path { path: "../pemo_runner_sdk" }, caps: [] }
         Dep { name: "pemo_recipe_llm_docs", source: .Path { path: "../pemo_recipe_llm_docs" }, caps: [] }
+        Dep { name: "pemo_recipes", source: .Path { path: "../pemo_recipes" }, caps: [] }
         Dep { name: "pemo_runner", source: .Path { path: "../pemo_runner" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

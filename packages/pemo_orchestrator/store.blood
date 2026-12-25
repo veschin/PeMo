@@ -3,6 +3,8 @@ namespace pemo_orchestrator
 pub const MAX_ARTIFACT_BYTES: u64 = 1048576
 pub const MAX_JOB_ARTIFACTS_BYTES: u64 = 16777216
 pub const DEFAULT_LEASE_SEC: u64 = 60
+pub const MAX_ACTIVE_JOBS: u64 = 8
+pub const MAX_ACTIVE_JOBS_PER_RECIPE: u64 = 4
 
 @derive(std.Json, Eq, Show)
 pub struct CreateJobReq {
@@ -150,18 +152,38 @@ pub fn connect_pg(db_url: str) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.
 }
 
 pub fn is_known_recipe(recipe: str) -> bool {
-    recipe == "llm-docs"
+    if recipe == "llm-docs"
         || recipe == "unit-tests"
+        || recipe == "unit-tests-java"
         || recipe == "svace-trivy-java"
         || recipe == "confluence-rag"
         || recipe == "jira-backlog"
-        || recipe.starts_with("llm-docs-")
+    {
+        return true
+    }
+    if recipe.starts_with("llm-docs-") {
+        let lang = recipe[9..recipe.len()].clone()
+        return pemo_core.is_supported_language(lang)
+    }
+    false
+}
+
+/// Validates that `llm-docs-<lang>` binds to its exact language image (Task 32.2).
+pub fn validate_recipe_image(recipe: str, image: str) -> () fails { pemo_core.PemoError } {
+    if recipe.starts_with("llm-docs-") {
+        let lang = recipe[9..recipe.len()].clone()
+        let expected = pemo_core.language_runner_image(lang)?
+        if image != expected {
+            fail pemo_core.PemoError.make(422, "wrong_recipe_image", "recipe $recipe requires image $expected, got $image")
+        }
+    }
 }
 
 pub fn create_or_dedupe_job(mut conn: pg.Conn, req: CreateJobReq, secret: str, now_sec: i64) -> CreateJobResp needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
     if !is_known_recipe(req.recipe) {
         fail pemo_core.PemoError.make(400, "unknown_recipe", "unknown recipe: ${req.recipe}")
     }
+    validate_recipe_image(req.recipe, req.image)?
     if req.target.key.trim().is_empty() || req.target.project_id == 0 {
         fail pemo_core.PemoError.make(400, "invalid_target", "target key and project_id are required")
     }
@@ -255,7 +277,7 @@ pub fn claim_job(mut conn: pg.Conn, job_id: str, runner_id: str, lease_sec: u64 
     }
     let qr = try {
         conn.query(
-            "SELECT status, attempt, max_attempts, (NOW() >= deadline_at)::text FROM core.jobs WHERE job_id = $1",
+            "SELECT status, attempt, max_attempts, (NOW() >= deadline_at)::text, recipe FROM core.jobs WHERE job_id = $1",
             [pg.Param.text(job_id)],
             0,
             .None,
@@ -268,6 +290,7 @@ pub fn claim_job(mut conn: pg.Conn, job_id: str, runner_id: str, lease_sec: u64 
     let att = cell_u64(qr.rows[0], 1)
     let max_att = cell_u64(qr.rows[0], 2)
     let past_deadline = cell_str(qr.rows[0], 3) == "true"
+    let recipe_name = cell_str(qr.rows[0], 4)
     if st == "cancelled" {
         fail pemo_core.PemoError.make(409, "job_cancelled", "job is cancelled")
     }
@@ -279,6 +302,23 @@ pub fn claim_job(mut conn: pg.Conn, job_id: str, runner_id: str, lease_sec: u64 
     }
     if att >= max_att {
         fail pemo_core.PemoError.make(409, "max_attempts_exceeded", "job exhausted max attempts")
+    }
+
+    // Enforce global active jobs quota (max 8) and per-recipe quota (max 4; Task 11 / shared.md).
+    let q_cnt = try {
+        conn.query(
+            "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE recipe = $1)::bigint FROM core.jobs WHERE status = 'running'",
+            [pg.Param.text(recipe_name)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if !q_cnt.rows.is_empty() {
+        let total_active = cell_u64(q_cnt.rows[0], 0)
+        let recipe_active = cell_u64(q_cnt.rows[0], 1)
+        if total_active >= MAX_ACTIVE_JOBS || recipe_active >= MAX_ACTIVE_JOBS_PER_RECIPE {
+            fail pemo_core.PemoError.make(429, "quota_exceeded", "active job quota reached (global=$total_active/8, recipe=$recipe_active/4)", true, 2000)
+        }
     }
 
     let lease_str = "$lease_sec"

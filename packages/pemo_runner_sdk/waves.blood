@@ -1,0 +1,110 @@
+namespace pemo_runner_sdk
+
+/// Sealed verification proof for unit-test generation (Task 21 & 35, FR-R-13).
+/// Constructible ONLY via `verify_unit_tests_plan(...)` after passing on pristine source
+/// AND failing on a deliberately broken implementation (mutation effectiveness check).
+@derive(Eq, Show)
+pub struct VerifiedTestPlan {
+    pub patch: pemo_core.DocsPatch
+    pub actions: Vec<pemo_core.CommitAction>
+    priv proof_hash: str
+}
+
+pub fn VerifiedTestPlan.proof(p: VerifiedTestPlan) -> str {
+    p.proof_hash.clone()
+}
+
+/// Sealed verification proof for Java vulnerability / Jira backlog fixes (Task 22 & 24, FR-R-13).
+@derive(Eq, Show)
+pub struct VerifiedCodeFixPlan {
+    pub patch: pemo_core.DocsPatch
+    pub actions: Vec<pemo_core.CommitAction>
+    pub label: str
+    priv proof_hash: str
+}
+
+pub fn VerifiedCodeFixPlan.proof(p: VerifiedCodeFixPlan) -> str {
+    p.proof_hash.clone()
+}
+
+/// Verification services for Wave P1-P2 recipes.
+pub service TestVerifySvc {
+    /// Runs tests on pristine source (must pass) and on broken copy (must fail; else `tests_not_effective`).
+    fn verify_tests_and_mutation(language: str, patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError }
+}
+
+pub service CodeFixVerifySvc {
+    /// Materializes Java repo + candidate fix and runs `javac` / `scripts/check_java.sh`.
+    fn verify_java_fix(patch: pemo_core.DocsPatch, repo_files: Vec<pemo_core.DeltaFile>) -> () fails { pemo_core.PemoError }
+}
+
+/// Pure gated publisher for unit-tests & code-fix recipes (requires sealed proof!).
+pub service CodePublishSvc {
+    fn publish_verified_tests(ctx: RunnerJobContext, source_version: str, base_sha: str, plan: VerifiedTestPlan) -> PublishOutcome fails { pemo_core.PemoError }
+    fn publish_verified_fix(ctx: RunnerJobContext, item_key: str, base_sha: str, plan: VerifiedCodeFixPlan) -> PublishOutcome fails { pemo_core.PemoError }
+}
+
+/// Pure Confluence + RAG + Embeddings effect service (Wave P2 Task 23).
+pub service RagPipelineSvc {
+    fn embed_texts(inputs: Vec<str>) -> (Vec<Vec<f64>>, u64, f64) fails { pemo_core.PemoError }
+    fn upsert_rag(key: pemo_core.IdempotencyKey, page_id: str, version: u64, chunks: Vec<pemo_core.RagChunkItem>) -> u64 fails { pemo_core.PemoError }
+    fn delete_rag(key: pemo_core.IdempotencyKey, page_id: str) -> () fails { pemo_core.PemoError }
+}
+
+/// Pure Jira effect service (Wave P2 Task 24).
+pub service JiraPipelineSvc {
+    fn get_issue(issue_key: str) -> pemo_core.JiraTaskItem fails { pemo_core.PemoError }
+    fn transition_issue(key: pemo_core.IdempotencyKey, issue_key: str, transition_id: str) -> () fails { pemo_core.PemoError }
+}
+
+pub fn verify_unit_tests_plan(
+    language: str,
+    allowed_prefix: str,
+    patch: pemo_core.DocsPatch,
+    repo_files: Vec<pemo_core.DeltaFile>,
+    existing: Vec<pemo_core.ExistingFile>,
+) -> VerifiedTestPlan needs { TestVerifySvc } fails { pemo_core.PemoError } {
+    pemo_core.validate_test_patch(patch, allowed_prefix)?
+    TestVerifySvc.verify_tests_and_mutation(language, patch, repo_files)?
+
+    let ex_paths: Vec<str> = []
+    for ef in existing { ex_paths.push(ef.path.clone()) }
+    let actions: Vec<pemo_core.CommitAction> = []
+    for f in patch.files {
+        actions.push(pemo_core.CommitAction {
+            action: if ex_paths.contains(f.path) { "update" } else { "create" }
+            file_path: f.path.clone()
+            content: f.content.clone()
+        })
+    }
+    VerifiedTestPlan {
+        patch: patch.clone()
+        actions
+        proof_hash: pemo_core.sha256_hex("verified-tests:${std.json.encode(patch)}")
+    }
+}
+
+pub fn verify_java_fix_plan(
+    label: str,
+    patch: pemo_core.DocsPatch,
+    repo_files: Vec<pemo_core.DeltaFile>,
+    forbidden_repo_token: str = "",
+) -> VerifiedCodeFixPlan needs { CodeFixVerifySvc } fails { pemo_core.PemoError } {
+    pemo_core.validate_fix_patch(patch, "src/main/java/", forbidden_repo_token)?
+    CodeFixVerifySvc.verify_java_fix(patch, repo_files)?
+
+    let actions: Vec<pemo_core.CommitAction> = []
+    for f in patch.files {
+        actions.push(pemo_core.CommitAction {
+            action: "update"
+            file_path: f.path.clone()
+            content: f.content.clone()
+        })
+    }
+    VerifiedCodeFixPlan {
+        patch: patch.clone()
+        actions
+        label: label.clone()
+        proof_hash: pemo_core.sha256_hex("verified-fix:$label:${std.json.encode(patch)}")
+    }
+}

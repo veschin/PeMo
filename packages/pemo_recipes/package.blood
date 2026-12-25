@@ -1,0 +1,9 @@
+Package {
+    name: "pemo_recipes"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "pemo_core", source: .Path { path: "../pemo_core" }, caps: [] }
+        Dep { name: "pemo_runner_sdk", source: .Path { path: "../pemo_runner_sdk" }, caps: [] }
+    ]
+}

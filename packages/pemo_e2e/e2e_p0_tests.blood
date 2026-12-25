@@ -419,18 +419,16 @@ test "e2e P0 HTTP mesh: full llm-docs, budgets, loop protection, noop, concurren
             // 10. BATCH TRIGGER ISOLATION (0 get_file calls; FR-BL-01, FR-BL-04)
             // =========================================================================
             reset_mocks()
-            clean_target(mut conn, "batch-http-orders")?
-            clean_target(mut conn, "batch-http-web")?
-            let bres = pemo_runner.trigger_batch_http(
+            clean_target(mut conn, "p0-batch-101")?
+            clean_target(mut conn, "p0-batch-103")?
+            clean_target(mut conn, "p0-batch-999")?
+            let bres = pemo_runner.trigger_batch_pemo_repos_http(
                 ORCH_URL,
                 CONN_GL_URL,
                 ctrl_tok,
-                [
-                    pemo_core.TargetSpec { key: "batch-http-orders", project_id: 101, service: "orders-service", language: "python" }
-                    pemo_core.TargetSpec { key: "batch-http-web", project_id: 103, service: "web-console", language: "js-ts" }
-                    pemo_core.TargetSpec { key: "batch-http-bad", project_id: 999, service: "unknown-service", language: "python" }
-                ],
-            )
+                "101:orders-service:python,103:web-console:js-ts,999:unknown-service:python",
+                "p0-batch-",
+            )?
             assert bres.len() == 3
             assert bres[0].ok && bres[1].ok && !bres[2].ok
             assert read_mock_metrics()?.gitlab_get_file == 0
