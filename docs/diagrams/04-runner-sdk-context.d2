@@ -7,49 +7,17 @@ vars: {
 
 direction: right
 
-gf_pod: "Runner Pod" {
-  g_recipe: "Recipe [caps: []]" {
-    label.near: top-left
-    dag_recipe: "Recipe\n[Blood]" {class: [dag; c4; t_olive]}
-    dag_gate: "VerifyGate\n[Blood]" {class: [dag; c4; t_teal]}
+gf_pod: "Runner Pod [Isolated]" {
+  dag_recipe: "Your Recipe\n[Logic Only]"
+  pkg_sdk: "Runner SDK\n[Steps, Verify Gate]"
+  ops_ws: "Sandbox\n[RO rootfs, /tmp]"
 
-    dag_recipe -> dag_gate: "patch" {style.stroke: "#65a30d"}
-    dag_gate -> dag_recipe: "VerifiedPlan" {style.stroke: "#0d9488"; style.stroke-dash: 3}
-  }
-
-  g_sdk: "pemo_runner_sdk" {
-    label.near: top-left
-    bld_orch_svc: "OrchestratorSvc\n[Blood]" {class: [base; c4]}
-    bld_git_svc: "GitLabSvc\n[Blood]" {class: [base; c4]}
-    bld_llm_svc: "LlmSvc\n[Blood]" {class: [base; c4]}
-    bld_ver_svc: "VerifySvc\n[Blood]" {class: [base; c4; t_teal]}
-  }
-
-  g_rt: "pemo_runner" {
-    bld_http: "ServiceHttp\n[Blood]" {class: [base; c4; t_amber]}
-    ops_ws: "Workspace\n[emptyDir]"
-    ts_pi: "Pi RPC\n[Node 22]" {class: [base; c4; t_purple]}
-  }
-
-  g_recipe.dag_recipe -> g_sdk.bld_orch_svc: "[needs]" {style.stroke: "#65a30d"}
-  g_recipe.dag_recipe -> g_sdk.bld_git_svc: "[needs]" {style.stroke: "#65a30d"}
-  g_recipe.dag_recipe -> g_sdk.bld_llm_svc: "[needs]" {style.stroke: "#65a30d"}
-  g_recipe.dag_gate -> g_sdk.bld_ver_svc: "[needs]" {style.stroke: "#0d9488"}
-
-  g_sdk.bld_orch_svc -> g_rt.bld_http: "[DTO]"
-  g_sdk.bld_git_svc -> g_rt.bld_http: "[DTO]"
-  g_sdk.bld_llm_svc -> g_rt.bld_http: "[DTO]"
-  g_sdk.bld_ver_svc -> g_rt.ops_ws: "[Exec]" {style.stroke: "#0d9488"}
-  g_rt.bld_http -> g_rt.ts_pi: "[JSONL]" {style.stroke: "#d97706"; style.stroke-dash: 3}
+  dag_recipe -> pkg_sdk: "[Services]"
+  pkg_sdk -> ops_ws: "verify"
 }
 
-g_pemo: "PeMo Services" {
-  bld_orch: "pemo-\norchestrator\n[Blood]" {class: [base; c4]}
-  bld_gitlab: "connector-\ngitlab\n[Blood]" {class: [base; c4]}
-  bld_llm: "connector-llm\n[Blood]" {class: [base; c4]}
-}
+bld_orch: "Orchestrator\n[State, Resume]"
+bld_conn: "Connectors\n[GitLab, LLM]"
 
-gf_pod.g_rt.bld_http -> g_pemo.bld_orch: "[HTTP]" {style.stroke: "#d97706"}
-gf_pod.g_rt.bld_http -> g_pemo.bld_gitlab: "[HTTP]" {style.stroke: "#d97706"}
-gf_pod.g_rt.bld_http -> g_pemo.bld_llm: "[HTTP]" {style.stroke: "#d97706"}
-gf_pod.g_rt.ts_pi -> g_pemo.bld_llm: "[HTTP]" {style.stroke: "#7c3aed"; style.stroke-dash: 3}
+gf_pod.pkg_sdk -> bld_orch: "[HTTP]"
+gf_pod.pkg_sdk -> bld_conn: "[HTTP]"

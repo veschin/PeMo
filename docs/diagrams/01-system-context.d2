@@ -7,49 +7,29 @@ vars: {
 
 direction: down
 
-operator_user: "Operator\n[Person]"
+operator_user: "Operator\n[Cron / API]"
 
 gf_pemo: "PeMo" {
-  bld_orch: "pemo-\norchestrator\n[Blood]" {class: [base; c4; t_blue]}
-  ops_k8s: "Kubernetes\n[Kata / gVisor]"
+  bld_orch: "Orchestrator\n[Blood]"
+  bld_runner: "Runner Pod\n[Isolated K8s]"
+  bld_gitlab: "GitLab Connector\n[Blood]"
+  bld_llm: "LLM Connector\n[Blood]"
+  db_pg: "PostgreSQL\n[PG 16]"
 
-  g_pod: "Runner Pod" {
-    bld_runner: "pemo-runner\n[Blood]" {class: [base; c4; t_olive]}
-    dag_recipe: "Recipe\n[Blood]" {class: [dag; c4]}
-    ts_pi: "Pi RPC\n[Node 22]" {class: [base; c4; t_purple]}
-  }
-
-  g_conn: "Connectors" {
-    bld_gitlab: "connector-\ngitlab\n[Blood]" {class: [base; c4; t_amber]}
-    bld_domain: "domain-\nconnectors\n[Blood]" {class: [base; c4; t_teal]}
-    bld_llm: "connector-llm\n[Blood]" {class: [base; c4; t_coral]}
-  }
-
-  db_pg: "PostgreSQL\n[PG 16]" {class: [database; c4]}
-
-  bld_orch -> ops_k8s: "[K8s API]" {style.stroke: "#1d4ed8"}
-  ops_k8s -> g_pod: "spawn"
-  bld_orch -> db_pg: "[PG]" {style.stroke: "#1d4ed8"}
-  bld_orch -> g_conn.bld_gitlab: "[HTTP]" {style.stroke: "#1d4ed8"}
-
-  g_pod.bld_runner -> g_pod.dag_recipe: "[Service]" {style.stroke: "#65a30d"}
-  g_pod.bld_runner -> g_pod.ts_pi: "[JSONL]" {style.stroke: "#65a30d"; style.stroke-dash: 3}
-  g_pod.bld_runner -> bld_orch: "[HTTP]" {style.stroke: "#65a30d"}
-  g_pod.bld_runner -> g_conn.bld_gitlab: "[HTTP]" {style.stroke: "#65a30d"}
-  g_pod.bld_runner -> g_conn.bld_domain: "[HTTP]" {style.stroke: "#65a30d"}
-  g_pod.bld_runner -> g_conn.bld_llm: "[HTTP]" {style.stroke: "#65a30d"}
-  g_pod.ts_pi -> g_conn.bld_llm: "[HTTP]" {style.stroke: "#7c3aed"; style.stroke-dash: 3}
-
-  g_conn -> db_pg: "[PG]"
+  bld_orch -> bld_runner: "spawn"
+  bld_orch -> db_pg: "[PG]"
+  bld_runner -> bld_orch: "[HTTP]"
+  bld_runner -> bld_gitlab: "[HTTP]"
+  bld_runner -> bld_llm: "[HTTP]"
+  bld_gitlab -> db_pg: "[PG]"
+  bld_llm -> db_pg: "[PG]"
 }
 
 g_ext: "External Systems" {
   ex_gitlab: "GitLab\n[Git API]"
-  ex_tools: "Tools\n[Trivy, SVACE,\nJira, Conf]"
   cloud_llm: "LLM Provider\n[OpenAI API]"
 }
 
 operator_user -> gf_pemo.bld_orch: "[HTTP]"
-gf_pemo.g_conn.bld_gitlab -> g_ext.ex_gitlab: "[HTTPS]" {style.stroke: "#d97706"}
-gf_pemo.g_conn.bld_domain -> g_ext.ex_tools: "[HTTPS]" {style.stroke: "#0d9488"}
-gf_pemo.g_conn.bld_llm -> g_ext.cloud_llm: "[HTTPS]" {style.stroke: "#e11d48"}
+gf_pemo.bld_gitlab -> g_ext.ex_gitlab: "[HTTPS]"
+gf_pemo.bld_llm -> g_ext.cloud_llm: "[HTTPS]"

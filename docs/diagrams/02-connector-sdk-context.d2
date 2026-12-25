@@ -7,43 +7,18 @@ vars: {
 
 direction: right
 
-g_callers: "Callers" {
-  bld_orch: "pemo-\norchestrator\n[Blood]" {class: [base; c4; t_blue]}
-  bld_runner: "pemo-runner\n[Blood]" {class: [base; c4; t_olive]}
-}
+bld_runners: "Runners (N)\n[No Secrets]"
 
 gf_sdk: "Connector SDK" {
-  g_rt: "Runtime" {
-    bld_gw: "Op Gateway\n[Blood, JWT]" {class: [base; c4; t_amber]}
-    bld_idem: "Idempotency\nGate\n[Blood]" {class: [base; c4; t_purple]}
-    bld_sync: "Sync Engine\n[Blood]" {class: [base; c4; t_teal]}
-    bld_up: "UpstreamHttp\n[Blood]" {class: [base; c4; t_coral]}
+  cfg_yaml: "Manifest\n[YAML]"
+  bld_conn: "Connector\n[Auth, Sync,\nIdempotency]"
 
-    bld_gw -> bld_idem: "mutate" {style.stroke: "#d97706"}
-    bld_gw -> bld_up: "read" {style.stroke: "#d97706"}
-    bld_idem -> bld_up: "exec" {style.stroke: "#7c3aed"}
-    bld_sync -> bld_up: "fetch" {style.stroke: "#0d9488"}
-  }
-
-  g_gen: "Codegen" {
-    cfg_man: "Manifest\n[YAML]"
-    dag_gen: "connector.gen\n[Blood]" {class: [dag; c4]}
-    cfg_out: "Artifacts\n[Blood, DDL]"
-
-    cfg_man -> dag_gen: "[YAML]"
-    dag_gen -> cfg_out: "emit"
-  }
+  cfg_yaml -> bld_conn: "codegen"
 }
 
-g_back: "Backends" {
-  ex_api: "External API\n[GitLab / LLM]"
-  db_pg: "PostgreSQL\n[PG 16]" {class: [database; c4]}
-}
+db_pg: "PostgreSQL\n[Facts, Audit]"
+ex_api: "External API\n[Secrets Here]"
 
-g_callers.bld_orch -> gf_sdk.g_rt.bld_gw: "[HTTP]" {style.stroke: "#1d4ed8"}
-g_callers.bld_runner -> gf_sdk.g_rt.bld_gw: "[HTTP]" {style.stroke: "#65a30d"}
-
-gf_sdk.g_rt.bld_up -> g_back.ex_api: "[HTTPS]" {style.stroke: "#e11d48"}
-gf_sdk.g_rt.bld_idem -> g_back.db_pg: "[PG]" {style.stroke: "#7c3aed"}
-gf_sdk.g_rt.bld_sync -> g_back.db_pg: "[PG TX]" {style.stroke: "#0d9488"}
-gf_sdk.g_gen.cfg_out -> g_back.db_pg: "[DDL]" {style.stroke-dash: 3}
+bld_runners -> gf_sdk.bld_conn: "[HTTP / JWT]"
+gf_sdk.bld_conn -> db_pg: "[PG TX]"
+gf_sdk.bld_conn -> ex_api: "[HTTPS]"
