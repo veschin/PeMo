@@ -1,131 +1,55 @@
 vars: {
   d2-config: {
     layout-engine: tala
-    theme: "Neutral Grey"
-    pad: 24
-    title: "Runner SDK Context"
-    description: "Compile-time isolated Blood recipe, sealed verification gate, SDK services, and host runtime."
+    pad: 16
   }
 }
 
 direction: right
 
-classes: {
-  recipe: {
-    style: {
-      fill: "#dcfce7"
-      stroke: "#15803d"
-      stroke-width: 2
-      border-radius: 8
-    }
-  }
-  gate: {
-    style: {
-      fill: "#ecfccb"
-      stroke: "#4d7c0f"
-      stroke-width: 2
-      border-radius: 8
-    }
-  }
-  svc: {
-    style: {
-      fill: "#f1f5f9"
-      stroke: "#334155"
-      stroke-width: 1.5
-      border-radius: 8
-    }
-  }
-  rt: {
-    style: {
-      fill: "#e0f2fe"
-      stroke: "#0369a1"
-      stroke-width: 2
-      border-radius: 8
-    }
-  }
-  control: {
-    style: {
-      fill: "#dbeafe"
-      stroke: "#2563eb"
-      stroke-width: 2
-      border-radius: 8
-    }
-  }
-  connector: {
-    style: {
-      fill: "#fef3c7"
-      stroke: "#b45309"
-      stroke-width: 2
-      border-radius: 8
-    }
-  }
-  focal: {
+gf_pod: "Runner Pod" {
+  g_recipe: "Recipe [caps: []]" {
     label.near: top-left
-    style: {
-      fill: "#f0fdf4"
-      stroke: "#15803d"
-      stroke-dash: 4
-      border-radius: 8
-    }
+    dag_recipe: "Recipe\n[Blood]" {class: [dag; c4; t_olive]}
+    dag_gate: "VerifyGate\n[Blood]" {class: [dag; c4; t_teal]}
+
+    dag_recipe -> dag_gate: "patch" {style.stroke: "#65a30d"}
+    dag_gate -> dag_recipe: "VerifiedPlan" {style.stroke: "#0d9488"; style.stroke-dash: 3}
   }
-  frame: {
+
+  g_sdk: "pemo_runner_sdk" {
     label.near: top-left
-    style: {
-      fill: "#ffffff"
-      stroke: "#94a3b8"
-      stroke-dash: 4
-      border-radius: 8
-    }
+    bld_orch_svc: "OrchestratorSvc\n[Blood]" {class: [base; c4]}
+    bld_git_svc: "GitLabSvc\n[Blood]" {class: [base; c4]}
+    bld_llm_svc: "LlmSvc\n[Blood]" {class: [base; c4]}
+    bld_ver_svc: "VerifySvc\n[Blood]" {class: [base; c4; t_teal]}
   }
+
+  g_rt: "pemo_runner" {
+    bld_http: "ServiceHttp\n[Blood]" {class: [base; c4; t_amber]}
+    ops_ws: "Workspace\n[emptyDir]"
+    ts_pi: "Pi RPC\n[Node 22]" {class: [base; c4; t_purple]}
+  }
+
+  g_recipe.dag_recipe -> g_sdk.bld_orch_svc: "[needs]" {style.stroke: "#65a30d"}
+  g_recipe.dag_recipe -> g_sdk.bld_git_svc: "[needs]" {style.stroke: "#65a30d"}
+  g_recipe.dag_recipe -> g_sdk.bld_llm_svc: "[needs]" {style.stroke: "#65a30d"}
+  g_recipe.dag_gate -> g_sdk.bld_ver_svc: "[needs]" {style.stroke: "#0d9488"}
+
+  g_sdk.bld_orch_svc -> g_rt.bld_http: "[DTO]"
+  g_sdk.bld_git_svc -> g_rt.bld_http: "[DTO]"
+  g_sdk.bld_llm_svc -> g_rt.bld_http: "[DTO]"
+  g_sdk.bld_ver_svc -> g_rt.ops_ws: "[Exec]" {style.stroke: "#0d9488"}
+  g_rt.bld_http -> g_rt.ts_pi: "[JSONL]" {style.stroke: "#d97706"; style.stroke-dash: 3}
 }
 
-pod: "Runner Pod" {
-  class: focal
-
-  pure: "Recipe [caps: []]" {
-    class: frame
-    recipe: "Recipe\n[Blood]" {class: recipe}
-    gate: "VerifyGate\n[Blood]" {class: gate}
-
-    recipe -> gate: "patch" {style.stroke: "#4d7c0f"}
-    gate -> recipe: "VerifiedPlan" {style.stroke: "#4d7c0f"; style.stroke-dash: 3}
-  }
-
-  sdk: "pemo_runner_sdk" {
-    class: frame
-    orch_svc: "OrchestratorSvc\n[Blood Service]" {class: svc}
-    git_svc: "GitLabSvc\n[Blood Service]" {class: svc}
-    llm_svc: "LlmSvc\n[Blood Service]" {class: svc}
-    ver_svc: "VerifySvc\n[Blood Service]" {class: svc}
-  }
-
-  host: "pemo_runner" {
-    class: frame
-    http: "ServiceHttp\n[Blood]" {class: rt}
-    ws: "Workspace\n[emptyDir]" {class: rt}
-    pi: "Pi RPC\n[Node 22]" {class: rt}
-  }
-
-  pure.recipe -> sdk.orch_svc: "[needs]" {style.stroke: "#15803d"}
-  pure.recipe -> sdk.git_svc: "[needs]" {style.stroke: "#15803d"}
-  pure.recipe -> sdk.llm_svc: "[needs]" {style.stroke: "#15803d"}
-  pure.gate -> sdk.ver_svc: "[needs]" {style.stroke: "#4d7c0f"}
-
-  sdk.orch_svc -> host.http: "[DTO]" {style.stroke: "#0369a1"}
-  sdk.git_svc -> host.http: "[DTO]" {style.stroke: "#0369a1"}
-  sdk.llm_svc -> host.http: "[DTO]" {style.stroke: "#0369a1"}
-  sdk.ver_svc -> host.ws: "[Exec]" {style.stroke: "#0369a1"}
-  host.http -> host.pi: "[JSONL]" {style.stroke: "#0369a1"; style.stroke-dash: 3}
+g_pemo: "PeMo Services" {
+  bld_orch: "pemo-\norchestrator\n[Blood]" {class: [base; c4]}
+  bld_gitlab: "connector-\ngitlab\n[Blood]" {class: [base; c4]}
+  bld_llm: "connector-llm\n[Blood]" {class: [base; c4]}
 }
 
-cluster: "PeMo Services" {
-  class: frame
-  orch: "pemo-orchestrator\n[Blood]" {class: control}
-  gitlab: "connector-gitlab\n[Blood]" {class: connector}
-  llm: "connector-llm\n[Blood]" {class: connector}
-}
-
-pod.host.http -> cluster.orch: "[HTTP]" {style.stroke: "#2563eb"}
-pod.host.http -> cluster.gitlab: "[HTTP]" {style.stroke: "#b45309"}
-pod.host.http -> cluster.llm: "[HTTP]" {style.stroke: "#b45309"}
-pod.host.pi -> cluster.llm: "[HTTP]" {style.stroke: "#b45309"; style.stroke-dash: 3}
+gf_pod.g_rt.bld_http -> g_pemo.bld_orch: "[HTTP]" {style.stroke: "#d97706"}
+gf_pod.g_rt.bld_http -> g_pemo.bld_gitlab: "[HTTP]" {style.stroke: "#d97706"}
+gf_pod.g_rt.bld_http -> g_pemo.bld_llm: "[HTTP]" {style.stroke: "#d97706"}
+gf_pod.g_rt.ts_pi -> g_pemo.bld_llm: "[HTTP]" {style.stroke: "#7c3aed"; style.stroke-dash: 3}

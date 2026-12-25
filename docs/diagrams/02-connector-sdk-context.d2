@@ -1,133 +1,49 @@
 vars: {
   d2-config: {
     layout-engine: tala
-    theme: "Neutral Grey"
-    pad: 24
-    title: "Connector SDK Context"
-    description: "Connector SDK manifest codegen, HTTP gateway, idempotency gate, atomic sync engine, and external boundary."
+    pad: 16
   }
 }
 
 direction: right
 
-classes: {
-  control: {
-    style: {
-      fill: "#dbeafe"
-      stroke: "#2563eb"
-      stroke-width: 2
-      border-radius: 8
-    }
+g_callers: "Callers" {
+  bld_orch: "pemo-\norchestrator\n[Blood]" {class: [base; c4; t_blue]}
+  bld_runner: "pemo-runner\n[Blood]" {class: [base; c4; t_olive]}
+}
+
+gf_sdk: "Connector SDK" {
+  g_rt: "Runtime" {
+    bld_gw: "Op Gateway\n[Blood, JWT]" {class: [base; c4; t_amber]}
+    bld_idem: "Idempotency\nGate\n[Blood]" {class: [base; c4; t_purple]}
+    bld_sync: "Sync Engine\n[Blood]" {class: [base; c4; t_teal]}
+    bld_up: "UpstreamHttp\n[Blood]" {class: [base; c4; t_coral]}
+
+    bld_gw -> bld_idem: "mutate" {style.stroke: "#d97706"}
+    bld_gw -> bld_up: "read" {style.stroke: "#d97706"}
+    bld_idem -> bld_up: "exec" {style.stroke: "#7c3aed"}
+    bld_sync -> bld_up: "fetch" {style.stroke: "#0d9488"}
   }
-  runner: {
-    style: {
-      fill: "#dcfce7"
-      stroke: "#15803d"
-      stroke-width: 2
-      border-radius: 8
-    }
-  }
-  artifact: {
-    shape: document
-    style: {
-      fill: "#fffbeb"
-      stroke: "#d97706"
-      stroke-width: 1.5
-    }
-  }
-  sdk_mod: {
-    style: {
-      fill: "#fef3c7"
-      stroke: "#b45309"
-      stroke-width: 2
-      border-radius: 8
-    }
-  }
-  store: {
-    shape: cylinder
-    style: {
-      fill: "#e2e8f0"
-      stroke: "#334155"
-      stroke-width: 2
-    }
-  }
-  external: {
-    style: {
-      fill: "#475569"
-      stroke: "#1e293b"
-      font-color: "#ffffff"
-      border-radius: 8
-    }
-  }
-  focal: {
-    label.near: top-left
-    style: {
-      fill: "#fffbeb"
-      stroke: "#b45309"
-      stroke-dash: 4
-      border-radius: 8
-    }
-  }
-  frame: {
-    label.near: top-left
-    style: {
-      fill: "#ffffff"
-      stroke: "#94a3b8"
-      stroke-dash: 4
-      border-radius: 8
-    }
+
+  g_gen: "Codegen" {
+    cfg_man: "Manifest\n[YAML]"
+    dag_gen: "connector.gen\n[Blood]" {class: [dag; c4]}
+    cfg_out: "Artifacts\n[Blood, DDL]"
+
+    cfg_man -> dag_gen: "[YAML]"
+    dag_gen -> cfg_out: "emit"
   }
 }
 
-callers: "Callers" {
-  class: frame
-  orch: "pemo-orchestrator\n[Blood]" {class: control}
-  runner: "pemo-runner\n[Blood]" {class: runner}
+g_back: "Backends" {
+  ex_api: "External API\n[GitLab / LLM]"
+  db_pg: "PostgreSQL\n[PG 16]" {class: [database; c4]}
 }
 
-sdk: "Connector SDK" {
-  class: focal
-  layout: grid {
-    columns: 1
-    gap: 24
-  }
+g_callers.bld_orch -> gf_sdk.g_rt.bld_gw: "[HTTP]" {style.stroke: "#1d4ed8"}
+g_callers.bld_runner -> gf_sdk.g_rt.bld_gw: "[HTTP]" {style.stroke: "#65a30d"}
 
-  rt: "Runtime" {
-    class: frame
-    direction: right
-    gw: "Op Gateway\n[HTTP, JWT]" {class: sdk_mod}
-    idem: "Idempotency Gate\n[Blood]" {class: sdk_mod}
-    sync: "Sync Engine\n[Blood]" {class: sdk_mod}
-    http: "UpstreamHttp\n[Blood]" {class: sdk_mod}
-
-    gw -> idem: "mutate" {style.stroke: "#b45309"}
-    gw -> http: "read" {style.stroke: "#b45309"}
-    idem -> http: "exec" {style.stroke: "#b45309"}
-    sync -> http: "fetch" {style.stroke: "#b45309"}
-  }
-
-  build: "Codegen" {
-    class: frame
-    direction: right
-    manifest: "Manifest\n[YAML]" {class: artifact}
-    gen: "pemo_connector.gen\n[Blood]" {class: sdk_mod}
-    out: "Artifacts\n[Blood, DDL, JSON]" {class: artifact}
-
-    manifest -> gen: "[YAML]" {style.stroke: "#d97706"}
-    gen -> out: "emit" {style.stroke: "#d97706"}
-  }
-}
-
-targets: "Backends" {
-  class: frame
-  pg: "PostgreSQL\n[PG 16]" {class: store}
-  ext: "External API\n[GitLab / LLM / Tools]" {class: external}
-}
-
-callers.orch -> sdk.rt.gw: "[HTTP]" {style.stroke: "#2563eb"}
-callers.runner -> sdk.rt.gw: "[HTTP]" {style.stroke: "#15803d"}
-
-sdk.build.out -> targets.pg: "[DDL]" {style.stroke: "#334155"; style.stroke-dash: 3}
-sdk.rt.sync -> targets.pg: "[PG TX]" {style.stroke: "#334155"}
-sdk.rt.idem -> targets.pg: "[PG]" {style.stroke: "#334155"}
-sdk.rt.http -> targets.ext: "[HTTPS]" {style.stroke: "#b45309"}
+gf_sdk.g_rt.bld_up -> g_back.ex_api: "[HTTPS]" {style.stroke: "#e11d48"}
+gf_sdk.g_rt.bld_idem -> g_back.db_pg: "[PG]" {style.stroke: "#7c3aed"}
+gf_sdk.g_rt.bld_sync -> g_back.db_pg: "[PG TX]" {style.stroke: "#0d9488"}
+gf_sdk.g_gen.cfg_out -> g_back.db_pg: "[DDL]" {style.stroke-dash: 3}
