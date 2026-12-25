@@ -1,0 +1,135 @@
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: "Neutral Grey"
+    pad: 24
+    title: "PeMo System Context"
+    description: "PeMo orchestrator, isolated runner pod, connectors, PostgreSQL storage, and external systems."
+  }
+}
+
+direction: down
+
+classes: {
+  actor: {
+    shape: c4-person
+    style: {
+      fill: "#1e293b"
+      stroke: "#0f172a"
+      font-color: "#ffffff"
+    }
+  }
+  control: {
+    style: {
+      fill: "#dbeafe"
+      stroke: "#2563eb"
+      stroke-width: 2
+      border-radius: 8
+    }
+  }
+  runner: {
+    style: {
+      fill: "#dcfce7"
+      stroke: "#15803d"
+      stroke-width: 2
+      border-radius: 8
+    }
+  }
+  connector: {
+    style: {
+      fill: "#fef3c7"
+      stroke: "#b45309"
+      stroke-width: 2
+      border-radius: 8
+    }
+  }
+  store: {
+    shape: cylinder
+    style: {
+      fill: "#e2e8f0"
+      stroke: "#334155"
+      stroke-width: 2
+    }
+  }
+  external: {
+    style: {
+      fill: "#475569"
+      stroke: "#1e293b"
+      font-color: "#ffffff"
+      border-radius: 8
+    }
+  }
+  focal: {
+    label.near: top-left
+    style: {
+      fill: "#f0fdf4"
+      stroke: "#15803d"
+      stroke-dash: 4
+      border-radius: 8
+    }
+  }
+  frame: {
+    label.near: top-left
+    style: {
+      fill: "#ffffff"
+      stroke: "#94a3b8"
+      stroke-dash: 4
+      border-radius: 8
+    }
+  }
+}
+
+operator: "Operator\n[Person]" {class: actor}
+
+pemo: "PeMo" {
+  class: focal
+
+  orchestrator: "pemo-orchestrator\n[Blood]" {class: control}
+  k8s: "Kubernetes\n[Kata / gVisor]" {class: external}
+
+  pod: "Runner Pod" {
+    class: frame
+    runner: "pemo-runner\n[Blood]" {class: runner}
+    recipe: "Recipe\n[Blood, caps: []]" {class: runner}
+    pi: "Pi RPC\n[Node 22]" {class: runner}
+
+    runner -> recipe: "[Service]" {style.stroke: "#15803d"}
+    runner -> pi: "[JSONL]" {style.stroke: "#15803d"; style.stroke-dash: 3}
+  }
+
+  connectors: "Connectors" {
+    class: frame
+    label.near: bottom-left
+    gitlab: "connector-gitlab\n[Blood]" {class: connector}
+    llm: "connector-llm\n[Blood]" {class: connector}
+    domain: "domain-connectors\n[Blood]" {class: connector}
+  }
+
+  pg: "PostgreSQL\n[PG 16]" {class: store}
+
+  orchestrator -> k8s: "[K8s API]" {style.stroke: "#2563eb"}
+  k8s -> pod: "spawn" {style.stroke: "#2563eb"}
+  orchestrator -> pg: "[PG]" {style.stroke: "#334155"}
+  orchestrator -> connectors.gitlab: "[HTTP]" {style.stroke: "#2563eb"}
+
+  pod.runner -> orchestrator: "[HTTP]" {style.stroke: "#15803d"}
+  pod.runner -> connectors.gitlab: "[HTTP]" {style.stroke: "#15803d"}
+  pod.runner -> connectors.llm: "[HTTP]" {style.stroke: "#15803d"}
+  pod.runner -> connectors.domain: "[HTTP]" {style.stroke: "#15803d"}
+  pod.pi -> connectors.llm: "[HTTP]" {style.stroke: "#15803d"; style.stroke-dash: 3}
+
+  connectors -> pg: "[PG]" {style.stroke: "#334155"}
+}
+
+ext: "External Systems" {
+  class: frame
+  label.near: bottom-left
+  gitlab: "GitLab\n[Git API]" {class: external}
+  llm: "LLM Provider\n[OpenAI API]" {class: external}
+  tools: "Tools\n[Trivy, SVACE,\nJira, Confluence]" {class: external}
+}
+
+operator -> pemo.orchestrator: "[HTTP]" {style.stroke: "#2563eb"}
+pemo.connectors.gitlab -> ext.gitlab: "[HTTPS]" {style.stroke: "#b45309"}
+pemo.connectors.llm -> ext.llm: "[HTTPS]" {style.stroke: "#b45309"}
+pemo.connectors.domain -> ext.tools: "[HTTPS]" {style.stroke: "#b45309"}

@@ -1,0 +1,68 @@
+vars: {
+  d2-config: {
+    theme: "Neutral Grey"
+    pad: 24
+    title: "Connector SDK Sequence"
+    description: "Scheduled atomic sync and idempotent mutation with reconciliation."
+  }
+}
+
+layout: sequence
+
+runner: "pemo-runner\n[Blood]"
+conn: "Connector\n[Blood]"
+pg: "PostgreSQL\n[PG 16]"
+ext: "External API\n[HTTPS]"
+
+sync: "1. Atomic Sync" {
+  shape: edge-group
+
+  conn.s -> ext: "GET snapshot"
+  ext -> conn.s: "entities[]" {style.stroke-dash: 3}
+
+  guard: "Empty Guard" {
+    shape: edge-group {branched: true; numbered: true}
+
+    reject: "empty while active > 0" {
+      conn.s -> pg: "INSERT run (failed)"
+      pg -> conn.s: "aborted" {style.stroke-dash: 3}
+    }
+
+    commit: "valid snapshot" {
+      conn.s -> pg: "TX: UPSERT facts + cursor"
+      pg -> conn.s: "COMMIT" {style.stroke-dash: 3}
+    }
+  }
+}
+
+mutate: "2. Idempotent Mutation" {
+  shape: edge-group
+
+  runner -> conn.m: "POST /v1/op/{op}"
+  conn.m -- conn.m: "Verify JWT + RBAC"
+  conn.m -> pg: "INSERT action (pending)"
+  pg -> conn.m: "ActionGate" {style.stroke-dash: 3}
+
+  gate: "Idempotency" {
+    shape: edge-group {branched: true; numbered: true}
+
+    replay: "succeeded" {
+      conn.m -> runner: "200 replay" {style.stroke-dash: 3}
+    }
+
+    conflict: "hash mismatch" {
+      conn.m -> runner: "409 conflict" {style.stroke-dash: 3}
+    }
+
+    exec: "proceed / reconcile" {
+      retry: "loop [429 / 5xx backoff]" {
+        shape: edge-group
+        conn.m -> ext: "lookup / mutate"
+        ext -> conn.m: "external_id" {style.stroke-dash: 3}
+      }
+      conn.m -> pg: "UPDATE action (succeeded)"
+      pg -> conn.m: "ok" {style.stroke-dash: 3}
+      conn.m -> runner: "200 external_id" {style.stroke-dash: 3}
+    }
+  }
+}

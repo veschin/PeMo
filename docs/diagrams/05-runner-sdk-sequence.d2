@@ -1,0 +1,70 @@
+vars: {
+  d2-config: {
+    theme: "Neutral Grey"
+    pad: 24
+    title: "Runner SDK Sequence"
+    description: "Durable step execution, verification gate, and batch idempotent publish."
+  }
+}
+
+layout: sequence
+
+runner: "pemo-runner\n[Blood]"
+orch: "Orchestrator\n[Blood]"
+gitlab: "connector-gitlab\n[Blood]"
+llm: "connector-llm\n[Blood]"
+
+boot: "1. Bootstrap" {
+  shape: edge-group
+  runner -> orch: "GET /context"
+  orch -> runner: "target, steps[]" {style.stroke-dash: 3}
+  runner -> orch: "POST /heartbeat"
+  orch -> runner: "lease +60s" {style.stroke-dash: 3}
+}
+
+phase_steps: "2. Analyze and Generate" {
+  shape: edge-group
+  step_loop: "loop [skip if input_hash completed]" {
+    shape: edge-group
+    runner -> gitlab: "POST /op/get_delta"
+    gitlab -> runner: "delta[]" {style.stroke-dash: 3}
+    runner -> orch: "POST /steps (analyze)"
+    orch -> runner: "ok" {style.stroke-dash: 3}
+
+    runner -> llm: "POST /op/chat_completions"
+    llm -> runner: "patch JSON" {style.stroke-dash: 3}
+    runner -> orch: "POST /steps (generate)"
+    orch -> runner: "ok" {style.stroke-dash: 3}
+  }
+}
+
+verify: "3. Verify" {
+  shape: edge-group
+  runner -- runner: "verify_plan (emptyDir)"
+
+  outcome: "Gate" {
+    shape: edge-group {branched: true; numbered: true}
+
+    fail: "failed" {
+      runner -> orch: "POST /fail"
+      orch -> runner: "failed" {style.stroke-dash: 3}
+    }
+
+    pass: "passed" {
+      runner -> orch: "POST /steps (verify)"
+      orch -> runner: "VerifiedPlan" {style.stroke-dash: 3}
+    }
+  }
+}
+
+publish: "4. Publish" {
+  shape: edge-group
+  runner -> gitlab: "POST /op/create_commit"
+  gitlab -> runner: "commit_id" {style.stroke-dash: 3}
+  runner -> gitlab: "POST /op/create_merge_request"
+  gitlab -> runner: "mr_iid" {style.stroke-dash: 3}
+  runner -> gitlab: "POST /op/merge_merge_request"
+  gitlab -> runner: "merged" {style.stroke-dash: 3}
+  runner -> orch: "POST /complete"
+  orch -> runner: "completed" {style.stroke-dash: 3}
+}

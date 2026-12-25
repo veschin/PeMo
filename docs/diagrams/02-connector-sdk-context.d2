@@ -1,0 +1,133 @@
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: "Neutral Grey"
+    pad: 24
+    title: "Connector SDK Context"
+    description: "Connector SDK manifest codegen, HTTP gateway, idempotency gate, atomic sync engine, and external boundary."
+  }
+}
+
+direction: right
+
+classes: {
+  control: {
+    style: {
+      fill: "#dbeafe"
+      stroke: "#2563eb"
+      stroke-width: 2
+      border-radius: 8
+    }
+  }
+  runner: {
+    style: {
+      fill: "#dcfce7"
+      stroke: "#15803d"
+      stroke-width: 2
+      border-radius: 8
+    }
+  }
+  artifact: {
+    shape: document
+    style: {
+      fill: "#fffbeb"
+      stroke: "#d97706"
+      stroke-width: 1.5
+    }
+  }
+  sdk_mod: {
+    style: {
+      fill: "#fef3c7"
+      stroke: "#b45309"
+      stroke-width: 2
+      border-radius: 8
+    }
+  }
+  store: {
+    shape: cylinder
+    style: {
+      fill: "#e2e8f0"
+      stroke: "#334155"
+      stroke-width: 2
+    }
+  }
+  external: {
+    style: {
+      fill: "#475569"
+      stroke: "#1e293b"
+      font-color: "#ffffff"
+      border-radius: 8
+    }
+  }
+  focal: {
+    label.near: top-left
+    style: {
+      fill: "#fffbeb"
+      stroke: "#b45309"
+      stroke-dash: 4
+      border-radius: 8
+    }
+  }
+  frame: {
+    label.near: top-left
+    style: {
+      fill: "#ffffff"
+      stroke: "#94a3b8"
+      stroke-dash: 4
+      border-radius: 8
+    }
+  }
+}
+
+callers: "Callers" {
+  class: frame
+  orch: "pemo-orchestrator\n[Blood]" {class: control}
+  runner: "pemo-runner\n[Blood]" {class: runner}
+}
+
+sdk: "Connector SDK" {
+  class: focal
+  layout: grid {
+    columns: 1
+    gap: 24
+  }
+
+  rt: "Runtime" {
+    class: frame
+    direction: right
+    gw: "Op Gateway\n[HTTP, JWT]" {class: sdk_mod}
+    idem: "Idempotency Gate\n[Blood]" {class: sdk_mod}
+    sync: "Sync Engine\n[Blood]" {class: sdk_mod}
+    http: "UpstreamHttp\n[Blood]" {class: sdk_mod}
+
+    gw -> idem: "mutate" {style.stroke: "#b45309"}
+    gw -> http: "read" {style.stroke: "#b45309"}
+    idem -> http: "exec" {style.stroke: "#b45309"}
+    sync -> http: "fetch" {style.stroke: "#b45309"}
+  }
+
+  build: "Codegen" {
+    class: frame
+    direction: right
+    manifest: "Manifest\n[YAML]" {class: artifact}
+    gen: "pemo_connector.gen\n[Blood]" {class: sdk_mod}
+    out: "Artifacts\n[Blood, DDL, JSON]" {class: artifact}
+
+    manifest -> gen: "[YAML]" {style.stroke: "#d97706"}
+    gen -> out: "emit" {style.stroke: "#d97706"}
+  }
+}
+
+targets: "Backends" {
+  class: frame
+  pg: "PostgreSQL\n[PG 16]" {class: store}
+  ext: "External API\n[GitLab / LLM / Tools]" {class: external}
+}
+
+callers.orch -> sdk.rt.gw: "[HTTP]" {style.stroke: "#2563eb"}
+callers.runner -> sdk.rt.gw: "[HTTP]" {style.stroke: "#15803d"}
+
+sdk.build.out -> targets.pg: "[DDL]" {style.stroke: "#334155"; style.stroke-dash: 3}
+sdk.rt.sync -> targets.pg: "[PG TX]" {style.stroke: "#334155"}
+sdk.rt.idem -> targets.pg: "[PG]" {style.stroke: "#334155"}
+sdk.rt.http -> targets.ext: "[HTTPS]" {style.stroke: "#b45309"}
