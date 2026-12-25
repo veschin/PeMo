@@ -242,3 +242,23 @@ pub fn run_atomic_sync(
     }
     tx_res
 }
+
+/// PostgreSQL TTL retention for connector fact tables (NFR-09, docs/contracts/shared.md):
+/// Deletes facts that have been marked missing for at least `retention_days` (default 30 days).
+pub fn purge_expired_missing_facts(
+    mut conn: pg.Conn,
+    table_name: str,
+    retention_days: u64 = 30,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    validate_table_ident(table_name)?
+    let days_s = "$retention_days"
+    let n = try {
+        conn.exec(
+            "DELETE FROM $table_name WHERE missing_since IS NOT NULL AND missing_since < NOW() - ($1::bigint * INTERVAL '1 day')",
+            [pg.Param.text(days_s)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_fail(e) }
+    if n > 0 { n.to_u64() } else { 0u64 }
+}

@@ -41,50 +41,8 @@ pub struct LlmResult {
     pub completion_tokens: u64
     pub total_tokens: u64
     pub cost_usd: f64
-}
-
-@derive(std.Json, Eq, Show)
-struct RawLlmMsg {
-    role: str
-    content: str
-}
-
-@derive(std.Json, Eq, Show)
-struct RawLlmKwargs {
-    reasoning_effort: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-struct RawLlmReq {
-    model: str
-    messages: Vec<RawLlmMsg>
-    chat_template_kwargs: RawLlmKwargs = RawLlmKwargs {}
-}
-
-@derive(std.Json, Eq, Show)
-struct RawLlmChoiceMsg {
-    role: str
-    content: str
-    reasoning_content: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-struct RawLlmChoice {
-    index: u64
-    message: RawLlmChoiceMsg
-}
-
-@derive(std.Json, Eq, Show)
-struct RawLlmUsage {
-    prompt_tokens: u64
-    completion_tokens: u64
-    total_tokens: u64
-}
-
-@derive(std.Json, Eq, Show)
-struct RawLlmResp {
-    choices: Vec<RawLlmChoice>
-    usage: RawLlmUsage
+    pub tool_calls: Vec<LlmToolCall> = []
+    pub streamed: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -528,48 +486,19 @@ pub fn llm_chat_completions(
     used_tokens: u64,
     used_cost: f64,
 ) -> LlmResult needs { UpstreamHttp } fails { pemo_core.PemoError } {
-    if api_key.trim().is_empty() {
-        fail pemo_core.PemoError.make(401, "provider_auth_missing", "LLM provider API key is missing")
-    }
-    if reasoning_effort == "medium" {
-        fail pemo_core.PemoError.make(400, "invalid_reasoning_effort", "reasoning_effort must be one of low, high, xhigh, off")
-    }
-    if used_tokens >= budget.max_tokens || used_cost >= budget.max_cost_usd {
-        fail pemo_core.PemoError.make(422, "budget_exceeded", "job LLM budget already exhausted")
-    }
-    let req_body = std.json.encode(RawLlmReq {
-        model: model.clone()
-        messages: [
-            RawLlmMsg { role: "system", content: system_prompt.clone() }
-            RawLlmMsg { role: "user", content: user_prompt.clone() }
-        ]
-        chat_template_kwargs: RawLlmKwargs { reasoning_effort: reasoning_effort.clone() }
-    })
-    let (st, resp_body) = try {
-        send_with_backoff("mock-llm", .Post, "/chat/completions", api_key, "", req_body, 1)?
-    } catch {
-        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } =>
-            fail pemo_core.PemoError { status, code, message: pemo_core.redact_secret(message, api_key), retryable, retry_after_ms }
-    }
-    if st != 200 {
-        fail pemo_core.PemoError.make(st, "llm_provider_error", pemo_core.redact_secret(resp_body, api_key), st == 429 || st >= 500, 1000)
-    }
-    let decoded = try { std.json.decode<RawLlmResp>(resp_body)? } catch {
-        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "malformed LLM completion JSON")
-    }
-    if decoded.choices.is_empty() {
-        fail pemo_core.PemoError.make(502, "llm_response_invalid", "LLM returned empty choices")
-    }
-    let cost = decoded.usage.total_tokens.to_f64() * 0.00001
-    if used_tokens + decoded.usage.total_tokens > budget.max_tokens || used_cost + cost > budget.max_cost_usd {
-        fail pemo_core.PemoError.make(422, "budget_exceeded", "LLM response exceeded job token/cost budget")
-    }
-    LlmResult {
-        content: decoded.choices[0].message.content.clone()
-        reasoning_content: decoded.choices[0].message.reasoning_content.clone()
-        prompt_tokens: decoded.usage.prompt_tokens
-        completion_tokens: decoded.usage.completion_tokens
-        total_tokens: decoded.usage.total_tokens
-        cost_usd: cost
-    }
+    llm_chat_completions_ext(
+        api_key,
+        model,
+        system_prompt,
+        user_prompt,
+        reasoning_effort,
+        budget,
+        used_tokens,
+        used_cost,
+        false,
+        [],
+        "",
+        [],
+        "",
+    )?
 }

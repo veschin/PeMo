@@ -4,6 +4,10 @@ namespace pemo_orchestrator
 pub struct OrchConfig {
     pub db_url: str
     pub internal_secret: str
+    pub k8s: K8sExecutorConfig = K8sExecutorConfig {}
+    pub scheduler: SchedulerConfig = SchedulerConfig {}
+    pub otlp_endpoint: str = ""
+    pub dashboard_public: bool = false
 }
 
 fn err_resp(e: pemo_core.PemoError) -> http.Response {
@@ -25,7 +29,21 @@ fn require_jwt(req: http.Request, secret: str, now_sec: i64) -> pemo_core.JobCla
     pemo_core.verify_job_token(tok, secret, now_sec)?
 }
 
-pub fn handle_orch_request(cfg: OrchConfig, req: http.Request) -> http.Response needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn handle_orch_request_with_services(
+    cfg: OrchConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    K8sApiHttp,
+    SchedulerGitLabHttp,
+    OtlpTransport,
+} {
     let path = std.text.from_utf8_lossy(req.path())
     let method = req.method()
     let body = std.text.from_utf8_lossy(req.body_bytes())
@@ -34,11 +52,83 @@ pub fn handle_orch_request(cfg: OrchConfig, req: http.Request) -> http.Response 
         return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
     }
 
+    // Minimal read-only operator dashboard (FR-O-07, NFR-08, Task 11.2 / 17.2):
+    // Strictly GET-only (405 on any mutation attempt), zero secrets/tokens exposed.
+    if path == "/dashboard" || path == "/api/v1/dashboard" || path.starts_with("/api/v1/dashboard/jobs/") {
+        if method != .Get {
+            return err_resp(pemo_core.PemoError.make(405, "method_not_allowed", "dashboard is strictly read-only"))
+        }
+        let now_sec = now_unix_sec()
+        if !cfg.dashboard_public {
+            let claims = try { require_jwt(req, cfg.internal_secret, now_sec)? } catch { e => return err_resp(e) }
+            if claims.sub != "orchestrator-control" {
+                return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required for dashboard"))
+            }
+        }
+        let conn = try { connect_pg(cfg.db_url)? } catch { e => return err_resp(e) }
+        defer pg.Conn.close(move conn)
+
+        if path == "/api/v1/dashboard" {
+            let sum = try { get_dashboard_summary(mut conn)? } catch { e => return err_resp(e) }
+            return ok_json(200, sum)
+        }
+        if path == "/dashboard" {
+            let sum = try { get_dashboard_summary(mut conn)? } catch { e => return err_resp(e) }
+            return http.Response.text(200, render_dashboard_html(sum)).with_content_type("text/html; charset=utf-8")
+        }
+        let jid = path[23..path.len()].clone()
+        if jid.is_empty() || jid.contains("/") {
+            return err_resp(pemo_core.PemoError.make(404, "not_found", "unknown dashboard job endpoint"))
+        }
+        let tr = try { get_trace(mut conn, jid)? } catch { e => return err_resp(e) }
+        return ok_json(200, tr)
+    }
+
     let now_sec = now_unix_sec()
     let claims = try { require_jwt(req, cfg.internal_secret, now_sec)? } catch { e => return err_resp(e) }
 
     let conn = try { connect_pg(cfg.db_url)? } catch { e => return err_resp(e) }
     defer pg.Conn.close(move conn)
+
+    // Control ops: retention, scheduler tick, K8s dispatch & reconcile.
+    if path == "/v1/retention/run" && method == .Post {
+        if claims.sub != "orchestrator-control" {
+            return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required for retention"))
+        }
+        let rep = try { run_pg_ttl_retention(mut conn)? } catch { e => return err_resp(e) }
+        return ok_json(200, rep)
+    }
+
+    if path == "/v1/scheduler/tick" && method == .Post {
+        if claims.sub != "orchestrator-control" {
+            return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required for scheduler"))
+        }
+        let rep = try { run_scheduler_tick(mut conn, cfg.scheduler, cfg.internal_secret, now_sec)? } catch { e => return err_resp(e) }
+        if cfg.k8s.enabled {
+            try {
+                let _ = dispatch_queued_k8s_jobs(mut conn, cfg.k8s, cfg.internal_secret, now_sec)?
+            } catch {
+                e => std.sys.Stdio.eprintln("pemo-orchestrator: scheduler k8s dispatch warning (${e.code}): ${e.message}")
+            }
+        }
+        return ok_json(200, rep)
+    }
+
+    if path == "/v1/k8s/dispatch" && method == .Post {
+        if claims.sub != "orchestrator-control" {
+            return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required for k8s dispatch"))
+        }
+        let rep = try { dispatch_queued_k8s_jobs(mut conn, cfg.k8s, cfg.internal_secret, now_sec)? } catch { e => return err_resp(e) }
+        return ok_json(200, rep)
+    }
+
+    if path == "/v1/k8s/reconcile" && method == .Post {
+        if claims.sub != "orchestrator-control" {
+            return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required for k8s reconcile"))
+        }
+        let rep = try { reconcile_k8s_jobs(mut conn, cfg.k8s)? } catch { e => return err_resp(e) }
+        return ok_json(200, rep)
+    }
 
     // GET /v1/links/{link_kind}/{source_key} (read-only cross-connector link lookup; FR-S-03).
     if path.starts_with("/v1/links/") && method == .Get {
@@ -59,7 +149,17 @@ pub fn handle_orch_request(cfg: OrchConfig, req: http.Request) -> http.Response 
         let parsed = try { std.json.decode<CreateJobReq>(body)? } catch {
             std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed create job JSON"))
         }
-        let res = try { create_or_dedupe_job(mut conn, parsed, cfg.internal_secret, now_sec)? } catch { e => return err_resp(e) }
+        let res = try { create_or_dedupe_job(mut conn, parsed.clone(), cfg.internal_secret, now_sec)? } catch { e => return err_resp(e) }
+        if !res.deduped {
+            emit_orch_telemetry("job_created", res.job_id, res.trace_id, parsed.recipe, parsed.target.key, res.status, 0, 0.0, true)
+            if cfg.k8s.enabled {
+                try {
+                    let _ = dispatch_queued_k8s_jobs(mut conn, cfg.k8s, cfg.internal_secret, now_sec)?
+                } catch {
+                    e => std.sys.Stdio.eprintln("pemo-orchestrator: k8s dispatch warning (${e.code}): ${e.message}")
+                }
+            }
+        }
         let code: u16 = if res.deduped { 200u16 } else { 201u16 }
         return ok_json(code, res)
     }
@@ -102,7 +202,12 @@ pub fn handle_orch_request(cfg: OrchConfig, req: http.Request) -> http.Response 
             let parsed = try { std.json.decode<SaveStepReq>(body)? } catch {
                 std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed step JSON"))
             }
-            let r = try { save_step(mut conn, job_id, parsed)? } catch { e => return err_resp(e) }
+            let r = try { save_step(mut conn, job_id, parsed.clone())? } catch { e => return err_resp(e) }
+            let tid = try { get_job_trace_id(mut conn, job_id)? } catch { e => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: trace_id lookup warning (${e.code}): ${e.message}")
+                job_id.clone()
+            }}
+            emit_orch_telemetry("step.${parsed.step_name}", job_id, tid, claims.recipe, claims.target.key, r.status, parsed.tokens_used, parsed.cost_usd, r.status == "completed")
             return ok_json(200, r)
         }
         if action == "artifacts" && method == .Post {
@@ -122,6 +227,11 @@ pub fn handle_orch_request(cfg: OrchConfig, req: http.Request) -> http.Response 
                 std.json.Bad { .. } => return err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed complete JSON"))
             }
             try { complete_job(mut conn, job_id, parsed.runner_id, parsed.status)? } catch { e => return err_resp(e) }
+            let tid = try { get_job_trace_id(mut conn, job_id)? } catch { e => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: trace_id lookup warning (${e.code}): ${e.message}")
+                job_id.clone()
+            }}
+            emit_orch_telemetry("job_complete", job_id, tid, claims.recipe, claims.target.key, parsed.status, 0, 0.0, true)
             return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
         }
         if action == "fail" && method == .Post {
@@ -131,13 +241,26 @@ pub fn handle_orch_request(cfg: OrchConfig, req: http.Request) -> http.Response 
             let next_st = try {
                 fail_job(mut conn, job_id, parsed.runner_id, parsed.error_code, parsed.error_message, parsed.retryable)?
             } catch { e => return err_resp(e) }
+            let tid = try { get_job_trace_id(mut conn, job_id)? } catch { e => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: trace_id lookup warning (${e.code}): ${e.message}")
+                job_id.clone()
+            }}
+            emit_orch_telemetry("job_fail", job_id, tid, claims.recipe, claims.target.key, next_st, 0, 0.0, false)
             return http.Response.text(200, "{\"ok\":true,\"status\":\"$next_st\"}").with_content_type("application/json")
         }
         if action == "cancel" && method == .Post {
             if claims.sub != "orchestrator-control" {
                 return err_resp(pemo_core.PemoError.make(403, "forbidden", "control token required to cancel jobs"))
             }
+            let pod_name = try { get_job_pod_name(mut conn, job_id)? } catch { e => return err_resp(e) }
             try { cancel_job(mut conn, job_id)? } catch { e => return err_resp(e) }
+            if cfg.k8s.enabled && !pod_name.is_empty() {
+                try {
+                    delete_k8s_job(cfg.k8s, pod_name)?
+                } catch {
+                    e => std.sys.Stdio.eprintln("pemo-orchestrator: k8s job cancel delete warning (${e.code}): ${e.message}")
+                }
+            }
             return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
         }
         if action == "trace" && method == .Get {
@@ -152,7 +275,30 @@ pub fn handle_orch_request(cfg: OrchConfig, req: http.Request) -> http.Response 
     err_resp(pemo_core.PemoError.make(404, "not_found", "unknown orchestrator endpoint"))
 }
 
-pub layer OrchApp(cfg: OrchConfig): http.App needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn handle_orch_request(
+    cfg: OrchConfig,
+    req: http.Request,
+) -> http.Response needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    if cfg.k8s.enabled {
+        provide {
+            K8sApiHttp.Live(cfg.k8s.api_url, cfg.k8s.bearer_token, cfg.k8s.ca_pem),
+            SchedulerGitLabHttp.Live,
+            OtlpTransport.Live(cfg.otlp_endpoint),
+        } {
+            handle_orch_request_with_services(cfg, req)
+        }
+    } else {
+        provide {
+            K8sApiHttp.Disabled,
+            SchedulerGitLabHttp.Live,
+            OtlpTransport.Live(cfg.otlp_endpoint),
+        } {
+            handle_orch_request_with_services(cfg, req)
+        }
+    }
+}
+
+pub layer OrchApp(cfg: OrchConfig): http.App needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = b
     }

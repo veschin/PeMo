@@ -1,0 +1,118 @@
+namespace pemo_core
+
+// Pure OTLP/HTTP JSON trace and metric builders (FR-O-07, FR-R-14, NFR-08; caps: []).
+// Sensitive attribute keys (token, secret, password, api_key, authorization) are always redacted.
+
+@derive(std.Json, Eq, Show)
+pub struct OtlpAttr {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtlpSpan {
+    pub trace_id: str
+    pub span_id: str
+    pub name: str
+    pub start_time_unix_nano: u64
+    pub end_time_unix_nano: u64
+    pub status_ok: bool
+    pub attributes: Vec<OtlpAttr>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtlpMetricPoint {
+    pub name: str
+    pub unit: str
+    pub value_int: i64
+    pub time_unix_nano: u64
+    pub attributes: Vec<OtlpAttr>
+}
+
+priv fn is_sensitive_attr_key(key: str) -> bool {
+    let k = key.lower()
+    k.contains("token")
+        || k.contains("secret")
+        || k.contains("password")
+        || k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("authorization")
+        || k.contains("credential")
+}
+
+priv fn encode_otlp_attrs_json(attrs: Vec<OtlpAttr>) -> str {
+    let parts: Vec<str> = []
+    for a in attrs {
+        let safe_val = if is_sensitive_attr_key(a.key) { "<REDACTED>" } else { a.value.clone() }
+        parts.push("{\"key\":${std.json.encode(a.key)},\"value\":{\"stringValue\":${std.json.encode(safe_val)}}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Normalizes a trace ID to 32 lowercase hex characters (W3C Trace Context / OTLP).
+pub fn normalize_trace_id_hex32(raw: str) -> str {
+    let h = sha256_hex(raw)
+    if raw.len() == 32 {
+        let ok = true
+        let bs = std.bytes.of_str(raw)
+        for i in 0..bs.len() {
+            let b = bs[i]
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !is_hex {
+                ok = false
+                break
+            }
+        }
+        if ok { return raw.clone() }
+    }
+    h[0..32].clone()
+}
+
+/// Normalizes a span ID to 16 lowercase hex characters (W3C Trace Context / OTLP).
+pub fn make_span_id_hex16(seed: str) -> str {
+    sha256_hex(seed)[0..16].clone()
+}
+
+priv fn normalize_span_id_hex16(raw: str) -> str {
+    if raw.len() == 16 {
+        let ok = true
+        let bs = std.bytes.of_str(raw)
+        for i in 0..bs.len() {
+            let b = bs[i]
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !is_hex {
+                ok = false
+                break
+            }
+        }
+        if ok { return raw.clone() }
+    }
+    make_span_id_hex16(raw)
+}
+
+/// Encodes OpenTelemetry OTLP/HTTP JSON payload for `POST /v1/traces`.
+pub fn encode_otlp_traces_json(service_name: str, spans: Vec<OtlpSpan>) -> str {
+    let span_items: Vec<str> = []
+    for sp in spans {
+        let tid = normalize_trace_id_hex32(sp.trace_id)
+        let sid = normalize_span_id_hex16(sp.span_id)
+        let st_code = if sp.status_ok { 1u64 } else { 2u64 }
+        let attrs_json = encode_otlp_attrs_json(sp.attributes)
+        span_items.push(
+            "{\"traceId\":\"$tid\",\"spanId\":\"$sid\",\"name\":${std.json.encode(sp.name)},\"kind\":1,\"startTimeUnixNano\":\"${sp.start_time_unix_nano}\",\"endTimeUnixNano\":\"${sp.end_time_unix_nano}\",\"attributes\":$attrs_json,\"status\":{\"code\":$st_code}}"
+        )
+    }
+    "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":${std.json.encode(service_name)}}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"pemo\",\"version\":\"0.1.0\"},\"spans\":[${std.text.join(span_items, ",")}]}]}]}"
+}
+
+/// Encodes OpenTelemetry OTLP/HTTP JSON payload for `POST /v1/metrics`.
+pub fn encode_otlp_metrics_json(service_name: str, metrics: Vec<OtlpMetricPoint>) -> str {
+    let metric_items: Vec<str> = []
+    for m in metrics {
+        let attrs_json = encode_otlp_attrs_json(m.attributes)
+        metric_items.push(
+            "{\"name\":${std.json.encode(m.name)},\"unit\":${std.json.encode(m.unit)},\"sum\":{\"dataPoints\":[{\"asInt\":\"${m.value_int}\",\"timeUnixNano\":\"${m.time_unix_nano}\",\"attributes\":$attrs_json}],\"aggregationTemporality\":2,\"isMonotonic\":true}}"
+        )
+    }
+    "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":${std.json.encode(service_name)}}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"pemo\",\"version\":\"0.1.0\"},\"metrics\":[${std.text.join(metric_items, ",")}]}]}]}"
+}

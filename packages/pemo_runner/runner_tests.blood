@@ -1,0 +1,75 @@
+namespace pemo_runner
+
+layer CaptureOtlpServiceHttp(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ServiceHttp {
+    fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let _ = method
+        let _ = bearer_token
+        let _ = idem_key
+        std.sync.Shared.with_mutex(log, { mut v => v.push("$base_url$path|$body") })
+        (200, r#"{"ok":true}"#)
+    }
+}
+
+test "bad path + happy path: optional Pi RPC subprocess (FR-R-11) and runner OTLP trace span (FR-R-14)" {
+    provide { std.sys.Host } {
+        let cfg = RunnerHttpConfig {
+            job_id: "job-pi-test"
+            job_token: "scoped-runner-jwt"
+            runner_id: "runner-pi"
+            orchestrator_url: "http://orchestrator:9000"
+            connector_gitlab_url: "http://connector-gitlab:8080"
+            connector_llm_url: "http://connector-llm:8080"
+        }
+
+        // 1. Bad path: empty Pi command fails cleanly.
+        assert (try { invoke_pi_rpc("   ", cfg.clone(), "sys", "usr", "low")? }).is_err()
+
+        // 2. Bad path: non-zero exit from Pi subprocess fails with pi_rpc_nonzero.
+        let bad_exit = try { invoke_pi_rpc("python3 -c import_sys_fail", cfg.clone(), "sys", "usr", "low")? }
+        assert bad_exit.is_err()
+
+        // 3. Bad path: Pi script returning invalid JSON or JSON-RPC error object fails cleanly.
+        let td = std.r#test.TempDir.with_prefix("pemo-pi-test-")?
+        defer { try { std.r#test.TempDir.close(move td)? } catch { e => std.sys.Stdio.eprintln("pi test temp cleanup: $e") } }
+
+        let bad_json_script = td.join("pi_bad_json.py")?
+        std.sys.write_text(bad_json_script.clone(), "import sys; sys.stdin.read(); print('not-json')\n")?
+        assert (try { invoke_pi_rpc("python3 $bad_json_script", cfg.clone(), "sys", "usr", "low")? }).is_err()
+
+        let rpc_err_script = td.join("pi_rpc_err.py")?
+        std.sys.write_text(
+            rpc_err_script.clone(),
+            "import json, sys\nsys.stdin.read()\nprint(json.dumps({'jsonrpc':'2.0','id':1,'error':{'code':-32001,'message':'upstream refused'}}))\n",
+        )?
+        assert (try { invoke_pi_rpc("python3 $rpc_err_script", cfg.clone(), "sys", "usr", "low")? }).is_err()
+
+        // 4. Happy path: Pi RPC subprocess receives JSON-RPC request over stdin, returns completion,
+        //    AND has strictly scrubbed env (zero DB URL / zero API keys / zero internal secret).
+        let ok_script = td.join("pi_ok.py")?
+        std.sys.write_text(
+            ok_script.clone(),
+            "import json, os, sys\nreq = json.loads(sys.stdin.readline())\nassert req['method'] == 'pemo.chat'\nassert 'PEMO_DATABASE_URL' not in os.environ\nassert 'PEMO_LLM_API_KEY' not in os.environ\nassert 'PEMO_INTERNAL_SECRET' not in os.environ\nassert os.environ.get('TMPDIR')\nassert os.environ.get('PEMO_CONNECTOR_LLM_URL') == 'http://connector-llm:8080'\nprint(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'content':'{\"ok\":true}','reasoning_content':'pi-step','total_tokens':77,'cost_usd':0.00077}}))\n",
+        )?
+        let comp = provide { PiRpcLlm(cfg, "python3 $ok_script") } {
+            pemo_runner_sdk.LlmSvc.chat("sys", "usr", "low")?
+        }
+        assert comp.content == r#"{"ok":true}"#
+        assert comp.reasoning_content == "pi-step"
+        assert comp.total_tokens == 77
+
+        // 5. Runner OTLP span export (FR-R-14): posts valid OTLP/HTTP JSON with canonical trace_id and cost_usd to /v1/traces.
+        let otlp_log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move otlp_log)
+        let canon_tid = "0123456789abcdef0123456789abcdef"
+        provide { CaptureOtlpServiceHttp(otlp_log) } {
+            emit_runner_otlp_span("http://otel-collector:4318", "job-pi-test", canon_tid, "llm-docs", "completed", 77, 0.00077, 1, 1000)
+        }
+        let captured = std.sync.Shared.with_mutex(otlp_log, { v => if v.is_empty() { "" } else { v[0].clone() } })
+        assert captured.contains("http://otel-collector:4318/v1/traces")
+        assert captured.contains("resourceSpans")
+        assert captured.contains("pemo-runner")
+        assert captured.contains(canon_tid)
+        assert captured.contains("pemo.cost_usd")
+        assert captured.contains("job-pi-test")
+    }
+}

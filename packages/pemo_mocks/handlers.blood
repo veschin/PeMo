@@ -80,26 +80,6 @@ struct ConfUpdateReq {
 }
 
 @derive(std.Json, Eq, Show)
-struct LlmMessage {
-    role: str
-    content: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-struct LlmTemplateKwargs {
-    reasoning_effort: str = ""
-}
-
-@derive(std.Json, Eq, Show)
-struct LlmChatReq {
-    model: str = "pemo-chat"
-    messages: Vec<LlmMessage>
-    stream: bool = false
-    tools: Vec<str> = []
-    chat_template_kwargs: LlmTemplateKwargs = LlmTemplateKwargs {}
-}
-
-@derive(std.Json, Eq, Show)
 struct EmbedReq {
     model: str = "pemo-embed"
     input: Vec<str> = []
@@ -697,25 +677,111 @@ fn handle_llm(mut s: MockState, method: http.Method, path: str, body: str) -> ht
     }
     if path == "/v1/chat/completions" || path == "/chat/completions" {
         if method != .Post { return http.Response.wrong_method("POST") }
-        let parsed = try {
-            std.json.decode<LlmChatReq>(body)?
-        } catch {
-            std.json.Bad { .. } => return json_resp(400, r#"{"error":{"message":"malformed JSON body","type":"invalid_request_error","code":"bad_request"}}"#)
+        let body_bytes = std.bytes.of_str(body)
+        let root = std.json.Cursor.new(body_bytes.view_of())
+        let root_ok = try { root.kind()? == .Object } catch { std.json.Bad { .. } => false }
+        if !root_ok {
+            return json_resp(400, r#"{"error":{"message":"malformed JSON body","type":"invalid_request_error","code":"bad_request"}}"#)
         }
-        if parsed.chat_template_kwargs.reasoning_effort == "medium" {
+        let model = try { root.str_or("model", "pemo-chat")? } catch { std.json.Bad { .. } => "pemo-chat" }
+        let stream = try { root.bool_or("stream", false)? } catch { std.json.Bad { .. } => false }
+        let effort_opt: Option<str> = try {
+            match root.opt_field("chat_template_kwargs")? {
+                .Some(kw) => kw.opt_str("reasoning_effort")?
+                .None => .None
+            }
+        } catch { std.json.Bad { .. } => .None }
+        let effort = effort_opt ?? ""
+        if effort == "medium" {
             return json_resp(400, r#"{"error":{"message":"reasoning_effort must be one of low, high, xhigh, off","type":"invalid_request_error","code":"invalid_reasoning_effort"}}"#)
         }
+
+        // Extract prompt text from both plain string and OpenAI multimodal content arrays (FR-L-02).
         let all_text = ""
-        for m in parsed.messages {
-            all_text.push(m.content)
-            all_text.push("\n")
+        let image_count: u64 = 0
+        let msgs_opt = try { root.opt_field("messages")? } catch { std.json.Bad { .. } => .None }
+        let .Some(msgs_arr) = msgs_opt else {
+            return json_resp(400, r#"{"error":{"message":"messages array required","type":"invalid_request_error","code":"bad_request"}}"#)
         }
-        let .Some(service) = match_fixture_service(all_text) else {
-            return json_resp(422, r#"{"error":{"message":"fixture source content not found","type":"invalid_request_error","code":"fixture_unmatched"}}"#)
+        while true {
+            let m_opt = try { msgs_arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(m) = m_opt else { break }
+            let c_opt = try { m.opt_field("content")? } catch { std.json.Bad { .. } => .None }
+            if c_opt is .Some(c_cur) {
+                let c_kind = try { c_cur.kind()? } catch { std.json.Bad { .. } => .Null }
+                if c_kind == .Str {
+                    let t_opt: Option<str> = try { .Some(c_cur.as_str()?) } catch { std.json.Bad { .. } => .None }
+                    if t_opt is .Some(t) {
+                        all_text.push(t)
+                        all_text.push("\n")
+                    }
+                } else if c_kind == .Array {
+                    let parts_cur = c_cur
+                    while true {
+                        let p_opt = try { parts_cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                        let .Some(part) = p_opt else { break }
+                        let ptype_opt: Option<str> = try { part.opt_str("type")? } catch { std.json.Bad { .. } => .None }
+                        let ptype = ptype_opt ?? ""
+                        if ptype == "text" {
+                            let pt_opt: Option<str> = try { part.opt_str("text")? } catch { std.json.Bad { .. } => .None }
+                            if pt_opt is .Some(pt) {
+                                all_text.push(pt)
+                                all_text.push("\n")
+                            }
+                        } else if ptype == "image_url" {
+                            image_count += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Detect first declared tool name if caller passed OpenAI `tools` (FR-L-02).
+        let first_tool_name = ""
+        let tools_opt = try { root.opt_field("tools")? } catch { std.json.Bad { .. } => .None }
+        if tools_opt is .Some(t_arr_in) {
+            let t_arr = t_arr_in
+            let t0_opt = try { t_arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+            if t0_opt is .Some(t0) {
+                let fn_name_opt: Option<str> = try {
+                    match t0.opt_field("function")? {
+                        .Some(fc) => fc.opt_str("name")?
+                        .None => .None
+                    }
+                } catch { std.json.Bad { .. } => .None }
+                first_tool_name = fn_name_opt ?? ""
+            }
+        }
+
+        let matched_svc = match_fixture_service(all_text)
+        let has_matched_svc = matched_svc is .Some(_)
+        let service = match matched_svc {
+            .Some(sv) => sv.clone()
+            .None => {
+                if image_count > 0 || !first_tool_name.is_empty() {
+                    "multimodal-tool-fixture"
+                } else {
+                    return json_resp(422, r#"{"error":{"message":"fixture source content not found","type":"invalid_request_error","code":"fixture_unmatched"}}"#)
+                }
+            }
         }
 
         s.metrics.llm_completions += 1
-        let patch_json = if all_text.contains("docs/llm/") {
+
+        // Tool-calling response path (FR-L-02).
+        if !first_tool_name.is_empty() {
+            let args_json = "{\"service\":${std.json.encode(service)},\"images\":$image_count}"
+            if stream {
+                let chunk = "data: {\"id\":\"chatcmpl-tool\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"selecting tool\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":${std.json.encode(first_tool_name)},\"arguments\":${std.json.encode(args_json)}}}]}}]}\n\ndata: {\"id\":\"chatcmpl-tool\",\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":25,\"total_tokens\":85}}\n\ndata: [DONE]\n\n"
+                return http.Response.text(200, move chunk).with_content_type("text/event-stream")
+            }
+            let body_tool = "{\"id\":\"chatcmpl-${s.metrics.llm_completions}\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"selecting tool\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":${std.json.encode(first_tool_name)},\"arguments\":${std.json.encode(args_json)}}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":25,\"total_tokens\":85}}"
+            return json_resp(200, body_tool)
+        }
+
+        let patch_json = if image_count > 0 && !has_matched_svc {
+            "{\"images_seen\":$image_count,\"summary\":\"multimodal image analyzed\"}"
+        } else if all_text.contains("docs/llm/") {
             std.json.encode(pemo_core.DocsPatch {
                 files: [pemo_core.DocsPatchFile {
                     path: "docs/llm/overview.md"
@@ -757,13 +823,13 @@ fn handle_llm(mut s: MockState, method: http.Method, path: str, body: str) -> ht
             })
         }
 
-        if parsed.stream {
+        if stream {
             let chunk = "data: {\"id\":\"chatcmpl-mock\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"analyzed\",\"content\":${std.json.encode(patch_json)}}}]}\n\ndata: {\"id\":\"chatcmpl-mock\",\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45,\"total_tokens\":165}}\n\ndata: [DONE]\n\n"
             return http.Response.text(200, move chunk).with_content_type("text/event-stream")
         }
         return http.Response.json(200, LlmChatResp {
             id: "chatcmpl-${s.metrics.llm_completions}"
-            model: parsed.model
+            model
             choices: [LlmChoice {
                 index: 0
                 message: LlmChoiceMsg {

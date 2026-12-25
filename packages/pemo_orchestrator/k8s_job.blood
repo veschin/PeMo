@@ -25,10 +25,99 @@ pub struct K8sJobSpec {
     pub containers: Vec<K8sContainerSpec>
 }
 
-pub fn build_runner_job_spec(job_id: str, image: str) -> K8sJobSpec {
+@derive(Eq, Show)
+pub struct K8sExecutorConfig {
+    pub enabled: bool = false
+    pub api_url: str = ""
+    pub k8s_namespace: str = "pemo"
+    pub bearer_token: str = ""
+    pub ca_pem: str = ""
+    pub orchestrator_url: str = "http://orchestrator:9000"
+    pub connector_gitlab_url: str = "http://connector-gitlab:8080"
+    pub connector_llm_url: str = "http://connector-llm:8080"
+    pub otlp_endpoint: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct K8sDispatchReport {
+    pub dispatched: u64 = 0
+    pub already_exists: u64 = 0
+    pub skipped_quota: u64 = 0
+    pub failed: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct K8sReconcileReport {
+    pub observed_jobs: u64 = 0
+    pub failed_synced: u64 = 0
+    pub leases_reclaimed: u64 = 0
+}
+
+/// Abstract Kubernetes API HTTP transport (live cluster API or deterministic test mock).
+pub service K8sApiHttp {
+    fn request(method: http.Method, path: str, body: str) -> (u16, str) fails { pemo_core.PemoError }
+}
+
+/// Custom PEM trust root layer for in-cluster Kubernetes API CA (`/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`).
+layer K8sCaRoots(pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(pem)) }
+    }
+}
+
+/// Live Kubernetes API client using `http.ClientFetch` + ServiceAccount Bearer token + optional CA PEM.
+pub layer K8sApiHttp.Live(api_url: str, bearer_token: str, ca_pem: str): K8sApiHttp needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn request(method: http.Method, path: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let base = if api_url.ends_with("/") { api_url[0..(api_url.len() - 1)].clone() } else { api_url.clone() }
+        let url = "$base$path"
+        let is_http = base.starts_with("http://")
+        let fetch_cfg = http.ClientFetchConfig { allow_http: is_http, allow_private_ips: true }
+        let req = http.ClientRequest.new(method, url)
+        let req = if !bearer_token.is_empty() {
+            try { req.with_header("Authorization", "Bearer $bearer_token")? } catch {
+                _ => fail pemo_core.PemoError.make(500, "k8s_header_error", "invalid K8s Authorization header")
+            }
+        } else { req }
+        let req = try { req.with_header("Accept", "application/json")? } catch {
+            _ => fail pemo_core.PemoError.make(500, "k8s_header_error", "invalid K8s Accept header")
+        }
+        let req = if !body.is_empty() { req.with_json_body(body) } else { req }
+
+        let resp = if !ca_pem.trim().is_empty() {
+            try {
+                provide { K8sCaRoots(ca_pem), http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                    http.Client.execute(req)?
+                }
+            } catch {
+                e => fail pemo_core.PemoError.make(503, "k8s_api_unreachable", "Kubernetes API request failed: $e", true, 1000)
+            }
+        } else {
+            try {
+                provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                    http.Client.execute(req)?
+                }
+            } catch {
+                e => fail pemo_core.PemoError.make(503, "k8s_api_unreachable", "Kubernetes API request failed: $e", true, 1000)
+            }
+        }
+        (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+    }
+}
+
+pub layer K8sApiHttp.Disabled: K8sApiHttp {
+    fn request(method: http.Method, path: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let _ = method
+        let _ = path
+        let _ = body
+        fail pemo_core.PemoError.make(503, "k8s_executor_disabled", "Kubernetes executor is not configured")
+    }
+}
+
+pub fn build_runner_job_spec(job_id: str, image: str, k8s_namespace: str = "pemo", attempt_num: u64 = 1) -> K8sJobSpec {
+    let att = if attempt_num == 0 { 1u64 } else { attempt_num }
     K8sJobSpec {
-        k8s_namespace: "pemo"
-        job_name: "pemo-job-${pemo_core.short_hex8(pemo_core.sha256_hex(job_id))}"
+        k8s_namespace: k8s_namespace.clone()
+        job_name: "pemo-job-${pemo_core.short_hex8(pemo_core.sha256_hex(job_id))}-a$att"
         runtime_class_name: "pemo-sandbox"
         automount_service_account_token: false
         ttl_seconds_after_finished: 600
@@ -73,5 +162,338 @@ pub fn validate_k8s_job_spec(spec: K8sJobSpec) -> () fails { pemo_core.PemoError
     }
     if c.cpu_request.is_empty() || c.cpu_limit.is_empty() || c.mem_request.is_empty() || c.mem_limit.is_empty() {
         fail pemo_core.PemoError.make(422, "forbidden_pod_spec", "CPU and memory requests and limits are required")
+    }
+}
+
+priv fn runner_mode_for_recipe(recipe: str) -> str {
+    if recipe == "unit-tests" || recipe == "unit-tests-java" { return "unit-tests" }
+    if recipe == "svace-trivy-java" { return "java-vuln" }
+    if recipe == "confluence-rag" { return "confluence-rag" }
+    if recipe == "jira-backlog" { return "jira-backlog" }
+    "run"
+}
+
+/// Builds a validated Kubernetes `batch/v1` Job JSON payload (FR-O-02, FR-O-08, FR-R-10).
+/// Always runs `validate_k8s_job_spec` first and never passes DB URLs or external credentials.
+pub fn build_k8s_batch_job_json(
+    spec: K8sJobSpec,
+    job_id: str,
+    job_token: str,
+    recipe: str,
+    deadline_sec: u64,
+    orch_url: str,
+    gl_url: str,
+    llm_url: str,
+    otlp_endpoint: str = "",
+) -> str fails { pemo_core.PemoError } {
+    validate_k8s_job_spec(spec)?
+    let c = spec.containers[0]
+    let mode = runner_mode_for_recipe(recipe)
+    let active_deadline = if deadline_sec == 0 { 900u64 } else { deadline_sec }
+    let env_items: Vec<str> = [
+        "{\"name\":\"TMPDIR\",\"value\":\"/workspace\"}"
+        "{\"name\":\"PEMO_JOB_ID\",\"value\":${std.json.encode(job_id)}}"
+        "{\"name\":\"PEMO_JOB_TOKEN\",\"value\":${std.json.encode(job_token)}}"
+        "{\"name\":\"PEMO_RUNNER_ID\",\"value\":${std.json.encode(spec.job_name)}}"
+        "{\"name\":\"PEMO_ORCHESTRATOR_URL\",\"value\":${std.json.encode(orch_url)}}"
+        "{\"name\":\"PEMO_CONNECTOR_GITLAB_URL\",\"value\":${std.json.encode(gl_url)}}"
+        "{\"name\":\"PEMO_CONNECTOR_LLM_URL\",\"value\":${std.json.encode(llm_url)}}"
+    ]
+    if !otlp_endpoint.trim().is_empty() {
+        env_items.push("{\"name\":\"PEMO_OTEL_EXPORTER_OTLP_ENDPOINT\",\"value\":${std.json.encode(otlp_endpoint)}}")
+    }
+    let env_json = "[${std.text.join(env_items, ",")}]"
+    "{\"apiVersion\":\"batch/v1\",\"kind\":\"Job\",\"metadata\":{\"name\":${std.json.encode(spec.job_name)},\"namespace\":${std.json.encode(spec.k8s_namespace)},\"labels\":{\"pemo.io/role\":\"runner\",\"pemo.io/job-id\":${std.json.encode(job_id)},\"pemo.io/recipe\":${std.json.encode(recipe)}}},\"spec\":{\"backoffLimit\":0,\"activeDeadlineSeconds\":$active_deadline,\"ttlSecondsAfterFinished\":${spec.ttl_seconds_after_finished},\"template\":{\"metadata\":{\"labels\":{\"pemo.io/role\":\"runner\",\"pemo.io/job-id\":${std.json.encode(job_id)}}},\"spec\":{\"restartPolicy\":\"Never\",\"automountServiceAccountToken\":false,\"runtimeClassName\":${std.json.encode(spec.runtime_class_name)},\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":10001,\"runAsGroup\":10001,\"fsGroup\":10001},\"volumes\":[{\"name\":\"workspace\",\"emptyDir\":{\"sizeLimit\":\"256Mi\"}}],\"containers\":[{\"name\":${std.json.encode(c.name)},\"image\":${std.json.encode(c.image)},\"imagePullPolicy\":\"IfNotPresent\",\"args\":[\"--mode=$mode\"],\"env\":$env_json,\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":10001,\"runAsGroup\":10001,\"readOnlyRootFilesystem\":true,\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}},\"resources\":{\"requests\":{\"cpu\":${std.json.encode(c.cpu_request)},\"memory\":${std.json.encode(c.mem_request)}},\"limits\":{\"cpu\":${std.json.encode(c.cpu_limit)},\"memory\":${std.json.encode(c.mem_limit)}}},\"volumeMounts\":[{\"name\":\"workspace\",\"mountPath\":\"/workspace\"}]}]}}}}"
+}
+
+/// Submits a single queued PeMo job attempt to Kubernetes `batch/v1` Jobs API idempotently (FR-O-02, FR-O-06).
+pub fn submit_k8s_job(
+    k8s_cfg: K8sExecutorConfig,
+    job_id: str,
+    job_token: str,
+    recipe: str,
+    image: str,
+    deadline_sec: u64,
+    attempt_num: u64 = 1,
+) -> (str, bool) needs { K8sApiHttp } fails { pemo_core.PemoError } {
+    let spec = build_runner_job_spec(job_id, image, k8s_cfg.k8s_namespace, attempt_num)
+    let payload = build_k8s_batch_job_json(
+        spec.clone(),
+        job_id,
+        job_token,
+        recipe,
+        deadline_sec,
+        k8s_cfg.orchestrator_url,
+        k8s_cfg.connector_gitlab_url,
+        k8s_cfg.connector_llm_url,
+        k8s_cfg.otlp_endpoint,
+    )?
+    let path = "/apis/batch/v1/namespaces/${k8s_cfg.k8s_namespace}/jobs"
+    let (st, body) = K8sApiHttp.request(.Post, path, payload)?
+    if st == 201 || st == 200 {
+        return (spec.job_name, false)
+    }
+    if st == 409 {
+        return (spec.job_name, true)
+    }
+    fail pemo_core.PemoError.make(st, "k8s_job_create_failed", body, st >= 500 || st == 429, 1000)
+}
+
+/// Deletes a Kubernetes Job and its pods on cancellation (`propagationPolicy=Background`; FR-O-03, FR-O-08).
+pub fn delete_k8s_job(k8s_cfg: K8sExecutorConfig, job_name: str) -> () needs { K8sApiHttp } fails { pemo_core.PemoError } {
+    if !k8s_cfg.enabled || job_name.trim().is_empty() {
+        return ()
+    }
+    let path = "/apis/batch/v1/namespaces/${k8s_cfg.k8s_namespace}/jobs/$job_name?propagationPolicy=Background"
+    let (st, body) = K8sApiHttp.request(.Delete, path, "")?
+    if st == 200 || st == 202 || st == 404 {
+        return ()
+    }
+    fail pemo_core.PemoError.make(st, "k8s_job_delete_failed", body, st >= 500 || st == 429, 1000)
+}
+
+/// Dispatches queued undispatched (`pod_name IS NULL`) PeMo jobs while enforcing
+/// target lock uniqueness, global(8) and per-recipe(4) active+starting quotas.
+pub fn dispatch_queued_k8s_jobs(
+    mut conn: pg.Conn,
+    k8s_cfg: K8sExecutorConfig,
+    internal_secret: str,
+    now_sec: i64,
+) -> K8sDispatchReport needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, K8sApiHttp } fails { pemo_core.PemoError } {
+    let rep = K8sDispatchReport {}
+    if !k8s_cfg.enabled { return rep }
+
+    // Count both actively running AND already-dispatched starting pods against global cap (8).
+    let q_cnt = try {
+        conn.query(
+            "SELECT COUNT(*)::bigint FROM core.jobs WHERE status = 'running' OR (status = 'queued' AND pod_name IS NOT NULL)",
+            [],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    let active_total = if q_cnt.rows.is_empty() { 0u64 } else { cell_u64(q_cnt.rows[0], 0) }
+    if active_total >= MAX_ACTIVE_JOBS {
+        rep.skipped_quota += 1
+        return rep
+    }
+
+    let queued = try {
+        conn.query(
+            "SELECT j.job_id, j.recipe, j.target_key, j.target_json::text, j.image, j.budget_json::text, j.attempt FROM core.jobs j WHERE j.status = 'queued' AND j.pod_name IS NULL AND j.attempt < j.max_attempts AND NOW() < j.deadline_at AND NOT EXISTS (SELECT 1 FROM core.jobs r WHERE r.target_key = j.target_key AND (r.status = 'running' OR (r.status = 'queued' AND r.pod_name IS NOT NULL))) ORDER BY j.created_at ASC LIMIT 8",
+            [],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+
+    let seen_targets: Vec<str> = []
+    for row in queued.rows {
+        let jid = cell_str(row, 0)
+        let recipe = cell_str(row, 1)
+        let target_key = cell_str(row, 2)
+        if seen_targets.contains(target_key) {
+            continue
+        }
+        let target = try { std.json.decode<pemo_core.TargetSpec>(cell_str(row, 3))? } catch {
+            std.json.Bad { .. } => {
+                rep.failed += 1
+                continue
+            }
+        }
+        let image = cell_str(row, 4)
+        let budget = try { std.json.decode<pemo_core.Budget>(cell_str(row, 5))? } catch {
+            std.json.Bad { .. } => pemo_core.Budget {}
+        }
+        let next_attempt = cell_u64(row, 6) + 1
+
+        let rq = try {
+            conn.query(
+                "SELECT COUNT(*)::bigint FROM core.jobs WHERE recipe = $1 AND (status = 'running' OR (status = 'queued' AND pod_name IS NOT NULL))",
+                [pg.Param.text(recipe)],
+                0,
+                .None,
+            )?
+        } catch { e => fail pg_err(e) }
+        let rec_active = if rq.rows.is_empty() { 0u64 } else { cell_u64(rq.rows[0], 0) }
+        if active_total + rep.dispatched + rep.already_exists >= MAX_ACTIVE_JOBS
+            || rec_active >= MAX_ACTIVE_JOBS_PER_RECIPE
+        {
+            rep.skipped_quota += 1
+            continue
+        }
+
+        let jtok = pemo_core.sign_job_token(
+            pemo_core.JobClaims {
+                iss: pemo_core.ISSUER
+                sub: "runner-$jid"
+                job_id: jid.clone()
+                recipe: recipe.clone()
+                target
+                exp: now_sec + 3600
+            },
+            internal_secret,
+        )?
+        let sub_res = try {
+            let (pod_name, existed) = submit_k8s_job(k8s_cfg, jid, jtok, recipe, image, budget.deadline_sec, next_attempt)?
+            let _ = try {
+                conn.exec(
+                    "UPDATE core.jobs SET pod_name = $2, updated_at = NOW() WHERE job_id = $1 AND status = 'queued' AND pod_name IS NULL",
+                    [pg.Param.text(jid), pg.Param.text(pod_name)],
+                    0,
+                    .None,
+                )?
+            } catch { e => fail pg_err(e) }
+            seen_targets.push(target_key.clone())
+            if existed { rep.already_exists += 1 } else { rep.dispatched += 1 }
+            true
+        } catch {
+            pemo_core.PemoError { code, message, .. } => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: k8s submit failed for $jid ($code): $message")
+                rep.failed += 1
+                false
+            }
+        }
+        let _ = sub_res
+    }
+    rep
+}
+
+/// Reconciles active/failed Kubernetes Jobs in 1 batch list call + reclaims expired leases (FR-O-02, FR-O-03, FR-O-08).
+/// Matches strictly on `(job_id, pod_name == metadata.name)` so old failed attempts never clobber a retry attempt.
+pub fn reconcile_k8s_jobs(mut conn: pg.Conn, k8s_cfg: K8sExecutorConfig) -> K8sReconcileReport needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, K8sApiHttp } fails { pemo_core.PemoError } {
+    let rep = K8sReconcileReport {}
+    rep.leases_reclaimed = expire_stale_leases(mut conn)?
+    if !k8s_cfg.enabled { return rep }
+
+    let path = "/apis/batch/v1/namespaces/${k8s_cfg.k8s_namespace}/jobs?labelSelector=pemo.io%2Frole%3Drunner"
+    let (st, body) = K8sApiHttp.request(.Get, path, "")?
+    if st != 200 {
+        fail pemo_core.PemoError.make(st, "k8s_list_failed", body, st >= 500 || st == 429, 1000)
+    }
+    let body_bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(body_bytes.view_of())
+    let items_opt = try { root.opt_field("items")? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "k8s_response_invalid", "invalid K8s JobList JSON")
+    }
+    let .Some(items_cur) = items_opt else { return rep }
+    while true {
+        let next_it = try { items_cur.next_elem()? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "k8s_response_invalid", "invalid K8s Job item JSON")
+        }
+        let .Some(item) = next_it else { break }
+        rep.observed_jobs += 1
+        let k8s_name_opt: Option<str> = try {
+            match item.opt_field("metadata")? {
+                .Some(meta) => meta.opt_str("name")?
+                .None => .None
+            }
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let k8s_name = k8s_name_opt ?? ""
+        let jid_opt: Option<str> = try {
+            match item.opt_field("metadata")? {
+                .Some(meta) => match meta.opt_field("labels")? {
+                    .Some(lbls) => lbls.opt_str("pemo.io/job-id")?
+                    .None => .None
+                }
+                .None => .None
+            }
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let jid = jid_opt ?? ""
+        let failed_cnt = try {
+            match item.opt_field("status")? {
+                .Some(st_cur) => st_cur.u64_or("failed", 0)?
+                .None => 0u64
+            }
+        } catch {
+            std.json.Bad { .. } => 0u64
+        }
+        if jid.is_empty() || k8s_name.is_empty() || failed_cnt == 0 { continue }
+        // Match exact pod_name, increment attempt if pod crashed before /claim, clear pod_name on re-queue.
+        let n = try {
+            conn.exec(
+                "UPDATE core.jobs SET attempt = CASE WHEN status = 'queued' THEN attempt + 1 ELSE attempt END, status = CASE WHEN (CASE WHEN status = 'queued' THEN attempt + 1 ELSE attempt END) < max_attempts AND NOW() < deadline_at THEN 'queued' ELSE 'failed' END, lease_owner = NULL, lease_until = NULL, pod_name = CASE WHEN (CASE WHEN status = 'queued' THEN attempt + 1 ELSE attempt END) < max_attempts AND NOW() < deadline_at THEN NULL ELSE pod_name END, error_code = COALESCE(error_code, 'k8s_pod_failed'), error_message = COALESCE(error_message, 'Kubernetes runner pod failed'), retryable = ((CASE WHEN status = 'queued' THEN attempt + 1 ELSE attempt END) < max_attempts AND NOW() < deadline_at), finished_at = CASE WHEN (CASE WHEN status = 'queued' THEN attempt + 1 ELSE attempt END) >= max_attempts OR NOW() >= deadline_at THEN NOW() ELSE NULL END, updated_at = NOW() WHERE job_id = $1 AND pod_name = $2 AND status IN ('queued', 'running')",
+                [pg.Param.text(jid), pg.Param.text(k8s_name)],
+                0,
+                .None,
+            )?
+        } catch { e => fail pg_err(e) }
+        if n > 0 {
+            rep.failed_synced += 1
+            try {
+                delete_k8s_job(k8s_cfg, k8s_name)?
+            } catch {
+                de => std.sys.Stdio.eprintln("pemo-orchestrator: failed to cleanup failed K8s job $k8s_name (${de.code}): ${de.message}")
+            }
+        }
+    }
+    rep
+}
+
+/// Loads in-cluster or explicit Kubernetes executor configuration from environment / ServiceAccount files.
+pub fn load_k8s_executor_config() -> K8sExecutorConfig needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let exec_mode = std.sys.Env.var("PEMO_EXECUTOR") ?? "auto"
+    if exec_mode == "local" {
+        return K8sExecutorConfig {}
+    }
+    let explicit_url = std.sys.Env.var("PEMO_K8S_API_URL") ?? ""
+    let k8s_host = std.sys.Env.var("KUBERNETES_SERVICE_HOST") ?? ""
+    let k8s_port = std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? "443"
+    let api_url = if !explicit_url.trim().is_empty() {
+        explicit_url.trim()
+    } else if !k8s_host.trim().is_empty() {
+        "https://$k8s_host:$k8s_port"
+    } else {
+        ""
+    }
+    if api_url.is_empty() {
+        return K8sExecutorConfig {}
+    }
+    let token_path = std.sys.Env.var("PEMO_K8S_TOKEN_PATH") ?? "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    let ca_path = std.sys.Env.var("PEMO_K8S_CA_CERT_PATH") ?? "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    let tok_env = std.sys.Env.var("PEMO_K8S_TOKEN") ?? ""
+    let bearer_token = if !tok_env.trim().is_empty() {
+        tok_env.trim()
+    } else {
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(token_path)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: k8s token read skipped ($token_path): $kind")
+                .None
+            }
+            std.Malformed {} => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: k8s token invalid UTF-8 ($token_path)")
+                .None
+            }
+        }
+        (raw_opt ?? "").trim()
+    }
+    let ca_pem_opt: Option<str> = if api_url.starts_with("https://") {
+        try { .Some(std.sys.Fs.read_text(ca_path)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: k8s CA cert read skipped ($ca_path): $kind")
+                .None
+            }
+            std.Malformed {} => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: k8s CA cert invalid UTF-8 ($ca_path)")
+                .None
+            }
+        }
+    } else { .None }
+    let ca_pem = ca_pem_opt ?? ""
+
+    K8sExecutorConfig {
+        enabled: true
+        api_url
+        k8s_namespace: std.sys.Env.var("PEMO_K8S_NAMESPACE") ?? "pemo"
+        bearer_token
+        ca_pem
+        orchestrator_url: std.sys.Env.var("PEMO_RUNNER_ORCHESTRATOR_URL") ?? "http://orchestrator:9000"
+        connector_gitlab_url: std.sys.Env.var("PEMO_RUNNER_CONNECTOR_GITLAB_URL") ?? "http://connector-gitlab:8080"
+        connector_llm_url: std.sys.Env.var("PEMO_RUNNER_CONNECTOR_LLM_URL") ?? "http://connector-llm:8080"
+        otlp_endpoint: std.sys.Env.var("PEMO_OTEL_EXPORTER_OTLP_ENDPOINT") ?? (std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "")
     }
 }

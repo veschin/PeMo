@@ -72,6 +72,11 @@ pub struct OpLlmChatReq {
     pub budget: pemo_core.Budget
     pub used_tokens: u64 = 0
     pub used_cost: f64 = 0.0
+    pub stream: bool = false
+    pub tools: Vec<LlmToolSpec> = []
+    pub tool_choice: str = ""
+    pub images: Vec<LlmImageInput> = []
+    pub response_format: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -204,18 +209,41 @@ pub fn handle_connector_request(
         let parsed = try { std.json.decode<OpLlmChatReq>(body)? } catch {
             std.json.Bad { .. } => return conn_err_resp(pemo_core.PemoError.make(400, "bad_request", "malformed chat_completions JSON"))
         }
+        let is_plain = !parsed.stream && parsed.tools.is_empty() && parsed.images.is_empty() && parsed.response_format.is_empty()
         let res = try {
-            llm_chat_completions(
-                cfg.llm_api_key,
-                cfg.llm_model,
-                parsed.system_prompt,
-                parsed.user_prompt,
-                parsed.reasoning_effort,
-                parsed.budget,
-                parsed.used_tokens,
-                parsed.used_cost,
-            )?
+            if is_plain {
+                llm_chat_completions(
+                    cfg.llm_api_key,
+                    cfg.llm_model,
+                    parsed.system_prompt,
+                    parsed.user_prompt,
+                    parsed.reasoning_effort,
+                    parsed.budget,
+                    parsed.used_tokens,
+                    parsed.used_cost,
+                )?
+            } else {
+                llm_chat_completions_ext(
+                    cfg.llm_api_key,
+                    cfg.llm_model,
+                    parsed.system_prompt,
+                    parsed.user_prompt,
+                    parsed.reasoning_effort,
+                    parsed.budget,
+                    parsed.used_tokens,
+                    parsed.used_cost,
+                    parsed.stream,
+                    parsed.tools,
+                    parsed.tool_choice,
+                    parsed.images,
+                    parsed.response_format,
+                )?
+            }
         } catch { e => return conn_err_resp(e) }
+        let accept = req.header("accept") ?? ""
+        if parsed.stream && accept.contains("text/event-stream") {
+            return http.Response.text(200, encode_llm_result_as_sse(res)).with_content_type("text/event-stream")
+        }
         return http.Response.json(200, res)
     }
 

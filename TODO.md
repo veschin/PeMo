@@ -106,7 +106,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 ## Wave P6 -- final acceptance
 
 - [x] 25 Final TZ acceptance audit -- `tasks/25-final-acceptance-audit.md` -- G16..G20,G23,G24,G29,G30,G32,G33,G34,G35,G36 -> G25 -- all scenario files
-  All waves P0–P6 (`G1..G36`, `G25`) verified with observed evidence on `main` (offline 25/25 + live `PEMO_REAL_LLM=1` DeepSeek `deepseek-flash` smoke + `G34` + `G35` + live `k3d` K8s + 4 release binaries + 2 independent `ACCEPT` reviews; provider note `deepseek-flash` vs `glm-5.3-flash` documented in `docs/audit.md`).
+  All waves P0–P6 (`G1..G36`, `G25`) + full TZ closure verified with observed evidence on `main`: 2 consecutive clean passes (`blood check: ok`, `28/28 passed`, `verify_p0_gates: ok`, `blood lint: 0 warnings`), real K8s API Job executor running live Pods in `k3d` (`dispatch_ms=409`, `saMount=False`, `runtimeClass=pemo-sandbox`, `ttl=600`, `gitlab_get_file=0`), 10 Linux Docker images verified in live `docker-compose` across all 6 language runners (`28.7 MiB / 512 MiB` cap), OTLP traces/metrics + hardened read-only dashboard (`401/200/405`), background scheduler + connector sync + PG TTL retention, `connector-llm` streaming/tools/images (`FR-L-02`), optional Pi RPC subprocess (`FR-R-11`), zero git/PG secret leaks, and independent auditor `VERDICT: ACCEPT`. Prior live `PEMO_REAL_LLM=1` DeepSeek run (`7dc67ea`) & local env limits documented in `docs/audit.md`.
 
 ## Parallel branches
 

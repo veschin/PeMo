@@ -59,30 +59,40 @@ pub fn main() -> u8 {
                 let job_token = std.sys.Env.var("PEMO_JOB_TOKEN") ?? ""
                 let runner_id = std.sys.Env.var("PEMO_RUNNER_ID") ?? "runner-cli"
                 let cfg = RunnerHttpConfig {
-                    job_id
+                    job_id: job_id.clone()
                     job_token
                     runner_id
                     orchestrator_url: orch_url
                     connector_gitlab_url: gl_url
                     connector_llm_url: llm_url
                 }
+                let otlp_endpoint = std.sys.Env.var("PEMO_OTEL_EXPORTER_OTLP_ENDPOINT") ?? (std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "")
+                let start_ns = std.sys.Clock.now()
                 if mode == "run" {
-                    let sum = try { run_llm_docs_job_http(cfg)? } catch {
+                    let sum = try { run_llm_docs_job_http(cfg.clone())? } catch {
                         e => {
+                            let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                            emit_runner_otlp_span(otlp_endpoint, job_id, tid, "llm-docs", "failed", 0, cost, 0, start_ns)
                             std.sys.Stdio.eprintln("pemo-runner job error (${e.code}): ${e.message}")
                             return 1
                         }
                     }
+                    let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                    emit_runner_otlp_span(otlp_endpoint, job_id, tid, "llm-docs", sum.status, sum.tokens_used, cost, sum.mr_iid, start_ns)
                     std.sys.Stdio.eprintln("completed status=${sum.status} mr=${sum.mr_iid} merged=${sum.merged}")
                     return 0
                 }
                 if mode == "unit-tests" {
-                    let sum = try { run_unit_tests_job_http(cfg)? } catch {
+                    let sum = try { run_unit_tests_job_http(cfg.clone())? } catch {
                         e => {
+                            let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                            emit_runner_otlp_span(otlp_endpoint, job_id, tid, "unit-tests", "failed", 0, cost, 0, start_ns)
                             std.sys.Stdio.eprintln("pemo-runner unit-tests error (${e.code}): ${e.message}")
                             return 1
                         }
                     }
+                    let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                    emit_runner_otlp_span(otlp_endpoint, job_id, tid, "unit-tests", sum.status, sum.tokens_used, cost, sum.mr_iid, start_ns)
                     std.sys.Stdio.eprintln("unit-tests status=${sum.status} mr=${sum.mr_iid} merged=${sum.merged}")
                     return 0
                 }
@@ -94,12 +104,16 @@ pub fn main() -> u8 {
                             return 1
                         }
                     }
-                    let sum = try { run_java_vuln_job_http(cfg, finding)? } catch {
+                    let sum = try { run_java_vuln_job_http(cfg.clone(), finding)? } catch {
                         e => {
+                            let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                            emit_runner_otlp_span(otlp_endpoint, job_id, tid, "svace-trivy-java", "failed", 0, cost, 0, start_ns)
                             std.sys.Stdio.eprintln("pemo-runner java-vuln error (${e.code}): ${e.message}")
                             return 1
                         }
                     }
+                    let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                    emit_runner_otlp_span(otlp_endpoint, job_id, tid, "svace-trivy-java", sum.status, sum.tokens_used, cost, sum.mr_iid, start_ns)
                     std.sys.Stdio.eprintln("java-vuln status=${sum.status} mr=${sum.mr_iid} merged=${sum.merged}")
                     return 0
                 }
@@ -116,22 +130,30 @@ pub fn main() -> u8 {
                         std.Overflow {} => 0u64
                     }
                     let archived = (std.sys.Env.var("PEMO_PAGE_ARCHIVED") ?? "0") == "1"
-                    let sum = try { run_confluence_rag_job_http(cfg, page, last_ver, archived)? } catch {
+                    let sum = try { run_confluence_rag_job_http(cfg.clone(), page, last_ver, archived)? } catch {
                         e => {
+                            let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                            emit_runner_otlp_span(otlp_endpoint, job_id, tid, "confluence-rag", "failed", 0, cost, 0, start_ns)
                             std.sys.Stdio.eprintln("pemo-runner confluence-rag error (${e.code}): ${e.message}")
                             return 1
                         }
                     }
+                    let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                    emit_runner_otlp_span(otlp_endpoint, job_id, tid, "confluence-rag", sum.status, sum.tokens_used, cost, sum.mr_iid, start_ns)
                     std.sys.Stdio.eprintln("confluence-rag status=${sum.status} item=${sum.item_id} tokens=${sum.tokens_used}")
                     return 0
                 }
                 let issue_key = std.sys.Env.var("PEMO_JIRA_ISSUE_KEY") ?? ""
-                let sum = try { run_jira_backlog_job_http(cfg, issue_key)? } catch {
+                let sum = try { run_jira_backlog_job_http(cfg.clone(), issue_key)? } catch {
                     e => {
+                        let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                        emit_runner_otlp_span(otlp_endpoint, job_id, tid, "jira-backlog", "failed", 0, cost, 0, start_ns)
                         std.sys.Stdio.eprintln("pemo-runner jira-backlog error (${e.code}): ${e.message}")
                         return 1
                     }
                 }
+                let (tid, cost) = fetch_runner_trace_meta(otlp_endpoint, cfg)
+                emit_runner_otlp_span(otlp_endpoint, job_id, tid, "jira-backlog", sum.status, sum.tokens_used, cost, sum.mr_iid, start_ns)
                 std.sys.Stdio.eprintln("jira-backlog status=${sum.status} item=${sum.item_id} mr=${sum.mr_iid}")
                 return 0
             }

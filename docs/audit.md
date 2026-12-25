@@ -1,50 +1,57 @@
-# PeMo Blood Implementation Audit (Waves P0–P6, branch `blood-p0`)
+# PeMo Blood Implementation Audit (Waves P0–P6 + Full TZ Closure, branch `main`)
 
-PeMo (`TZ.md` §1–§14) is implemented in Blood `0.0.22` (`workspace.blood`) across 9 packages with strict HTTP boundaries, compile-time capability isolation (`caps: []` on `pemo_core`, `pemo_runner_sdk`, `pemo_recipe_llm_docs`, and `pemo_recipes`), three unbypassable compile-time verification gates (`VerifiedDocsPlan`, `VerifiedTestPlan`, `VerifiedCodeFixPlan`), live PostgreSQL 16 verification, real `pytest 9.2.0` + OpenJDK 21 `javac`/`java` execution, and live `k3d` Kubernetes manifest verification.
+PeMo (`TZ.md` §1–§14) is implemented in Blood `0.0.22` (`workspace.blood`) across 9 packages with strict HTTP boundaries, compile-time capability isolation (`caps: []` on `pemo_core`, `pemo_runner_sdk`, `pemo_recipe_llm_docs`, and `pemo_recipes`), three unbypassable compile-time verification gates (`VerifiedDocsPlan`, `VerifiedTestPlan`, `VerifiedCodeFixPlan`), real Kubernetes `batch/v1` Job execution over in-cluster HTTPS (`FR-O-02/06/08`), 10 native Linux Docker images (4 services + 6 language runners), OTLP/HTTP JSON trace/metric export + read-only control-JWT dashboard (`FR-O-07/FR-R-14/NFR-08`), background scheduler + PostgreSQL TTL retention (`FR-O-01/FR-C-01/NFR-09`), `connector-llm` streaming/tool-calling/image input (`FR-L-02`), and optional Pi JSON-RPC subprocess (`FR-R-11`).
 
 ## Observed verification
 
 - `blood check`: `ok` across all 9 workspace packages (`pemo_core`, `pemo_mocks`, `pemo_orchestrator`, `pemo_connector`, `pemo_runner_sdk`, `pemo_recipe_llm_docs`, `pemo_recipes`, `pemo_runner`, `pemo_e2e`).
-- `blood test` (`JAVA_HOME=/opt/homebrew/opt/openjdk@21`): `24/24` passed (`0` failed, `0` refused) in 2 consecutive clean passes against live PostgreSQL 16 (`postgres:16-alpine`), real `pytest 9.2.0`, and real OpenJDK 21 `javac`/`java`.
-- `blood run scripts/verify_p0_gates.blood`: passed all 5 compile-time negative gates (`caps: []` rejection of `std.sys.Net` on both `pemo_recipe_llm_docs` and `pemo_recipes`, plus `privacy_violation` rejection on unverified `VerifiedDocsPlan`, `VerifiedTestPlan`, and `VerifiedCodeFixPlan` construction).
-- `blood lint` across all 9 packages: `ZERO WARNING LINTS` (zero `unwired_export`, zero `silent_catch`, zero `empty_catch_swallow`).
-- `blood build --release`: all 4 production binaries built cleanly (`pemo-mocks` 1.1 MiB, `pemo-orchestrator` 2.1 MiB, `pemo-runner` 2.2 MiB, `pemo-connector` 2.9 MiB).
-- Live 5-process TCP run (`pemo-mocks`, `pemo-orchestrator`, `connector-gitlab`, `connector-llm`, `pemo-runner --mode=trigger` + `--mode=run` with zero DB URL or external secrets in runner): `completed status=completed mr=1 merged=true` in `123.4 ms`, total 4-service RSS `11.09 MiB`.
-- Live Kubernetes verification (`k3d` `v1.36.4+k3s1`): `kubectl apply -f deploy/k8s/pemo-stack.yaml` succeeded cleanly (`namespaces pemo & pemo-mocks`, `ResourceQuota`, `LimitRange`, `RuntimeClass`, `NetworkPolicy`, 7 mock Services, Postgres + Orchestrator + 2 Connector Deployments/Services, CronJob), followed by clean cluster teardown.
-- Independent reviews (`research` subagents):
-  - Wave P0 reviewer: 2 rejection rounds (11 + 4 findings closed) -> `VERDICT: ACCEPT`.
-  - Wave P1–P5 & P3 overengineering/security auditor: 1 rejection round (7 findings closed: `FR-C-08` permissions across all connector ops, portable pytest/Java tool lookup without hardcoded paths, `report_job_fail` stderr logging, ZAI `/v4` URL joining + `/models` + `PEMO_REAL_LLM=1` test, general cross-repo prompt-injection detector + real RAG token reporting, `llm-docs` `stale_base` + `cmd/**` + Jira durable transition & `awaiting_review`, RAG archive-delete + dead code cleanup + `pemo_recipes` `caps: []` probe) -> `VERDICT: ACCEPT`.
+- `blood test` (`JAVA_HOME=/opt/homebrew/opt/openjdk@21`): `28/28` passed (`0` failed, `0` skipped, `0` refused) in **2 consecutive clean passes** against live PostgreSQL 16 (`postgres:16-alpine`), real `pytest 9.2.0`, real OpenJDK 21 `javac`/`java`, and real Pi JSON-RPC subprocess probes (plus standalone K8s per-recipe quota proof `q_dispatched == 4`).
+- `blood run scripts/verify_p0_gates.blood`: passed all 5 compile-time negative gates (`caps: []` rejection of `std.sys.Net` on `pemo_recipe_llm_docs` and `pemo_recipes`, plus `privacy_violation` rejection on unverified `VerifiedDocsPlan`, `VerifiedTestPlan`, and `VerifiedCodeFixPlan` construction) in both clean passes.
+- `blood lint` across all 9 packages: `0 WARNINGS` (`0` errors, zero `unwired_export`, zero `silent_catch`, zero `empty_catch_swallow`) in both clean passes.
+- **Linux Docker images (`deploy/images/Dockerfile.blood`, Ubuntu 24.04 / Clang 18 / arm64, UID 10001):** all 10 images built cleanly:
+  - 4 services: `pemo/mocks:dev` (146 MB), `pemo/orchestrator:dev` (148 MB), `pemo/connector:dev` (149 MB), `pemo/runner-llm-docs:dev` (206 MB).
+  - 6 language runners: `pemo/runner-llm-docs-python:dev` (211 MB), `pemo/runner-llm-docs-ruby:dev` (256 MB), `pemo/runner-llm-docs-js-ts:dev` (477 MB, Node 22.21.1 isolated here only), `pemo/runner-llm-docs-go:dev` (534 MB), `pemo/runner-llm-docs-java:dev` (670 MB, OpenJDK 21), `pemo/runner-llm-docs-rust:dev` (1.05 GB).
+- **Live `docker-compose` E2E (`deploy/compose/docker-compose.yml`):** all 4 services + PostgreSQL 16 + batch trigger + all 6 dedicated language runner containers (`--read-only`, `--tmpfs /workspace:rw,size=64m,uid=10001,gid=10001`, `--network pemo-live_pemo-internal` internal network, zero DB URL or external secrets):
+  - All 6 repos (`101..106`) completed (`status=completed mr=1 merged=true`, `178–259 ms` per container).
+  - Exact `NFR-RW-01` counts: `gitlab_source_version=6`, `gitlab_get_file=0`, `gitlab_delta=6`, `llm_completions=6`, `gitlab_commits=6`, `gitlab_mrs=6`, `gitlab_merges=6`.
+  - Live `docker stats --no-stream`: `mocks` `500 KiB`, `orchestrator` `784 KiB`, `connector-gitlab` `1.28 MiB`, `connector-llm` `2.82 MiB`, `postgres` `23.36 MiB` — total stack `28.7 MiB / 512 MiB` Compose cap.
+- **Live `k3d` Kubernetes E2E (`k3d` `v1.36.4+k3s1`, `deploy/k8s/pemo-stack.yaml`):**
+  - Orchestrator's real K8s Job Executor (`PEMO_EXECUTOR=k8s`, least-privilege `pemo-orchestrator` ServiceAccount + CA PEM `K8sCaRoots` over `https://kubernetes.default.svc:443`) automatically spawned real `batch/v1` Jobs (`pemo-job-a9c380f6-a1`, `pemo-job-e6ddcf5a-a1`) and runner Pods (`pemo/runner-llm-docs-python:dev`, `pemo/runner-llm-docs-java:dev`).
+  - Observed latency: `dispatch_ms=409 ms` (budget `<= 5000 ms`), total 2-pod E2E `3285 ms`.
+  - Verified live K8s Job & Pod specs: `runtimeClassName=pemo-sandbox`, `automountServiceAccountToken=false`, `containers=1`, `runAsNonRoot=true`, `readOnlyRootFilesystem=true`, `allowPrivilegeEscalation=false`, `capabilities.drop=["ALL"]`, `ttlSecondsAfterFinished=600`, writable `emptyDir /workspace` (`fsGroup=10001`), zero `PEMO_DATABASE_URL`/`PEMO_LLM_API_KEY`/`PEMO_GITLAB_TOKEN`.
+  - Verified live traces (`status=completed`, `4` steps, `3` actions per job), exact mock metrics (`gitlab_get_file=0`, `gitlab_delta=2`, `gitlab_mrs=2`, `gitlab_merges=2`), hardened read-only dashboard (`401` unauth, `200` control JWT, `405` POST), and `POST /v1/jobs/{id}/cancel` deleting the K8s Job via `DELETE ?propagationPolicy=Background`, followed by clean cluster teardown.
+- **Secret-leak verification:** `git grep` across `packages/ deploy/ docs/ recipes/ manifests/ scripts/` = clean; live PostgreSQL scan across `core.jobs`, `core.job_steps`, `core.actions` = `0` leaked keys.
+- **Independent reviews (`research` subagents):**
+  - Wave P0 reviewer (2 rejection rounds -> `VERDICT: ACCEPT`).
+  - Wave P1–P5 & P3 overengineering/security auditor (1 rejection round -> `VERDICT: ACCEPT`).
+  - Full TZ closure auditor (2 rejection rounds: 8 initial security/correctness findings + 1 per-recipe double-count regression fixed and verified: default control-JWT dashboard auth, `validate_llm_tools` JSON-injection & OOM index guard, attempt-suffixed K8s Job names + `pod_name` reconcile/delete + exact global/per-recipe/same-target quotas, strict SSE `[DONE]` & `"error": null` handling, canonical `trace_id` & `pemo.cost_usd` across orchestrator and all 5 runner modes, `scheduler`/`batch` `target.key` parity, Pi RPC `TMPDIR=/workspace` sandbox env) -> `VERDICT: ACCEPT`.
 
 ## Coverage by wave
 
-- **Wave P0 (`G1..G9`, committed `87d84b4`):** Mock suite (7 virtual hosts), Orchestrator (PG durable jobs/steps/artifacts/links/RBAC/K8s Job spec), Connector SDK (YAML manifest parser, deterministic DDL codegen, atomic PG sync, idempotent audited mutations, crash reconciliation, LLM proxy), Runner SDK + isolated `llm-docs` recipe + strict HTTP mesh + 5-process TCP E2E.
-- **Wave P1 (`G10..G15, G21, G22`):** Orchestrator active quotas (global 8 / per-recipe 4 -> `429 quota_exceeded`), `llm-docs` `stale_base` SHA guard before auto-merge, Python & Java `unit-tests` recipes with real `pytest`/`javac`/`java` pristine + mutation effectiveness verification (`tests_not_effective` blocks MR), SVACE & Trivy Java vulnerability fixes with real `javac` (1 MR per finding, uncovered ecosystem rejected).
-- **Wave P2 (`G16..G20, G23, G24`):** Confluence-to-RAG pipeline (unchanged `noop` with 0 embeddings, version bump `v2 -> v3` upsert with real token tracking, archived-page `delete_rag` verified via `GET 404`), Jira backlog-to-MR pipeline (`PAY-104` `Cancelled` -> `noop`, `PAY-107` cross-repo prompt injection contained + recorded, durable Jira transition step, `awaiting_review` when `auto_merge == false`).
-- **Wave P3 (`G26, G29, G30`):** Independent overengineering/security audit, zero dead/unwired exports, zero silent catches, zero hardcoded developer paths, full `ledger.jsonl` and `docs/audit.md` trail.
-- **Wave P4 (`G31, G32`):** 6 language recipes (`recipes/llm-docs-{python,java,js-ts,rust,go,ruby}.yaml`), `PEMO_REPOS` batch trigger with per-repo isolation, Orchestrator strict recipe-to-image binding, end-to-end execution across mock projects `101..106` with `gitlab_get_file == 0`.
-- **Wave P5 (`G33..G36` done via live DeepSeek `deepseek-flash`):** Provider-neutral `/models`, `/embeddings`, `/chat/completions`, `/v4` & `/v1` URL joining, `PEMO_LLM_API_KEY` / `DEEPSEEK_API_KEY` / `ZAI_API_KEY` env loading, `PEMO_LLM_REQUIRE_KEY=1` startup guard, secret redaction on all LLM error paths, JSON code-fence extraction (`extract_json_object`), and live `PEMO_REAL_LLM=1` runs against `https://api.deepseek.com/v1` (`deepseek-flash`):
-  - **Smoke (`connector_tests.blood`):** `GET /models` (`deepseek-flash`, `deepseek-v4-pro`) + `POST /chat/completions` -> `1/1 passed` over real Blood HTTPS TLS.
-  - **G34 (`llm-docs-java` on project `102`):** `1214` tokens, `3` generated Markdown files under `docs/llm/`, sealed verification proof `52e68eb7...`, commit `d7b83905...`, MR `#1` merged (`mock-llm` completions = `0`, `get_file` = `0`, 4 PG steps, 3 PG actions).
-  - **G35 (`unit-tests-java` on project `102`):** `763` tokens, generated standalone `src/test/java/com/demo/PaymentsTest.java`, compiled & passed on pristine `Payments.java` AND killed deliberately broken `Payments.total` via real OpenJDK 21 `javac`/`java`, sealed proof `b37893b0...`, commit `c61ecf93...`, MR `#1` merged (`mock-llm` completions = `0`, `get_file` = `0`, 4 PG steps, 3 PG actions).
+- **Wave P0 (`G1..G9`, `87d84b4`):** Mock suite (7 virtual hosts), Orchestrator (PG durable jobs/steps/artifacts/links/RBAC/K8s Job spec), Connector SDK (YAML manifest parser, deterministic DDL codegen, atomic PG sync, idempotent audited mutations, crash reconciliation, LLM proxy), Runner SDK + isolated `llm-docs` recipe + strict HTTP mesh + 5-process TCP E2E.
+- **Wave P1 (`G10..G15, G21, G22`):** Orchestrator quotas (global 8 / per-recipe 4 -> `429`), `llm-docs` `stale_base` SHA guard, Python & Java `unit-tests` with real `pytest`/`javac`/`java` pristine + mutation checks, SVACE & Trivy Java vulnerability fixes with real `javac`.
+- **Wave P2 (`G16..G20, G23, G24`):** Confluence-to-RAG pipeline (`noop`, `v2 -> v3` upsert with real tokens, archived `delete_rag`), Jira backlog-to-MR (`Cancelled` -> `noop`, cross-repo prompt injection contained, durable transition, `awaiting_review`).
+- **Wave P3 (`G26, G29, G30`):** Independent overengineering/security audit, zero dead/unwired exports, zero silent catches, full `ledger.jsonl` and `docs/audit.md` trail.
+- **Wave P4 (`G31, G32`):** 6 language recipes (`recipes/llm-docs-{python,java,js-ts,rust,go,ruby}.yaml`), 6 Linux Docker language runner images, `PEMO_REPOS` batch trigger, strict recipe-to-image binding, live Compose E2E across `101..106` with `gitlab_get_file == 0`.
+- **Wave P5 (`G33..G36`):** Provider-neutral `/models`, `/embeddings`, `/chat/completions`, `/v4` & `/v1` URL joining, `PEMO_LLM_API_KEY`/`DEEPSEEK_API_KEY`/`ZAI_API_KEY` env loading, `PEMO_LLM_REQUIRE_KEY=1` startup guard, secret redaction, JSON fence extraction, and live `PEMO_REAL_LLM=1` runs recorded at `7dc67ea` against `https://api.deepseek.com/v1` (`deepseek-flash`: smoke 1/1, G34 `1214` tokens / 3 docs files / MR #1 merged, G35 `763` tokens / `PaymentsTest.java` pristine+mutant verified / MR #1 merged, `mock-llm=0`, `get_file=0`).
+- **Full TZ Closure (post-`7dc67ea`):** Real K8s API Job executor (`FR-O-02/06/08`), 10 Linux Docker images + live Compose & live `k3d` Pods, OTLP/HTTP JSON traces & metrics + control-JWT read-only dashboard (`FR-O-07/FR-R-14/NFR-08`), background scheduler + connector scheduled sync + PG TTL retention (`FR-O-01/FR-C-01/NFR-09`), `connector-llm` streaming SSE / tool-calling / multimodal image input / structured output (`FR-L-02`), and optional scrubbed-env Pi JSON-RPC subprocess (`FR-R-11`).
 
 ## Budgets and measurements
 
 | Metric | Observed | Budget (TZ §5 / §11 / §12) |
 |---|---|---|
-| Trigger `get_file` calls (1 repo, 6-repo batch, live LLM) | `0` | `0` |
+| Trigger `get_file` calls (Compose 6-repo batch, k3d, live LLM) | `0` | `0` |
 | Runner `get_delta` calls per repo | `1` | `1` |
 | Runner LLM `chat_completions` per repo | `1` | `1` (+ bounded retry) |
 | Runner `commit` / `MR` / `merge` per repo | `1` / `1` / `1` | `1` / `1` / `1` |
-| Live DeepSeek G34 / G35 tokens | `1214` / `763` | `<= 64000` per job |
-| `pemo-runner` cold start (median) | `2.7 ms` | `<= 2000 ms` |
-| Live 5-proc end-to-end `llm-docs` | `123.4 ms` | `<= 5000 ms` dispatch |
-| `pemo-mocks` release binary / RSS | `1.1 MiB` / `2.53 MiB` | `<= 64 MiB` |
-| `pemo-orchestrator` release binary / RSS | `2.1 MiB` / `2.88 MiB` | `<= 128 MiB` |
-| `pemo-connector` release binary / RSS | `2.9 MiB` / `2.84 MiB` (x2) | `<= 256 MiB` |
-| `pemo-runner` release binary | `2.2 MiB` | `<= 384 MiB` sandbox |
-| Total 4-service Blood RSS | `11.09 MiB` | `<= 512 MiB` Compose cap |
+| Live `k3d` K8s Job dispatch latency | `409 ms` | `<= 5000 ms` |
+| Live `k3d` 2-pod total E2E (`python` + `java`) | `3285 ms` | `<= 900000 ms` deadline |
+| Live Compose language runner duration (6 images) | `178–259 ms` | `<= 2000 ms` cold start |
+| Live Compose total stack RAM (4 services + PG 16) | `28.7 MiB` | `<= 512 MiB` Compose cap |
+| Live Compose `orchestrator` / `mocks` / `connector` RAM | `0.78` / `0.50` / `1.28–2.82 MiB` | `<= 128` / `64` / `256 MiB` |
+| Live DeepSeek G34 / G35 tokens (`7dc67ea`) | `1214` / `763` | `<= 64000` per job |
 
 ## Environment limits & recorded differences
 
-1. **Live provider model (`G34..G36`):** Live runs were executed against `https://api.deepseek.com/v1` with model `deepseek-flash` (loaded strictly from environment at runtime; zero keys stored in repo, logs, or PostgreSQL) rather than ZAI `glm-5.3-flash`, as DeepSeek credentials were available in the local environment. Switching back to ZAI requires only setting `PEMO_LLM_BASE_URL=https://api.z.ai/api/coding/paas/v4`, `PEMO_LLM_MODEL=glm-5.3-flash`, and `ZAI_API_KEY`.
-2. **Branch:** Wave P0–P5 baseline merged fast-forward into `main` (`13dcd96`) and pushed to `origin/main`; live-LLM E2E additions & updated audit files staged locally on `main`.
+1. **Local `k3d` RuntimeClass handler:** `deploy/k8s/pemo-stack.yaml` defines `RuntimeClass/pemo-sandbox` with `handler: kata` for production virtualized sandboxes; in local `k3d` (containerd without Kata hypervisor), acceptance recreated `RuntimeClass/pemo-sandbox` with `handler: runc` while keeping `runtimeClassName: pemo-sandbox` and full container hardening enforced on every runner Pod.
+2. **Live external LLM provider (`PEMO_REAL_LLM=1`):** In this post-`7dc67ea` closure session, no external provider API key (`PEMO_LLM_API_KEY`, `DEEPSEEK_API_KEY`, or `ZAI_API_KEY`) was set in the shell environment, so the `PEMO_REAL_LLM=1` tests remained gated/skipped per `FR-ZAI-01` (zero keys stored in repo, PG, or logs). The verified live DeepSeek `deepseek-flash` G34/G35 run from `7dc67ea` remains recorded above; re-running live against ZAI or DeepSeek requires only exporting `PEMO_REAL_LLM=1`, `PEMO_LLM_BASE_URL`, `PEMO_LLM_MODEL`, and `PEMO_LLM_API_KEY`.

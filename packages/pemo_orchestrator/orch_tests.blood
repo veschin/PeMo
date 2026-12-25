@@ -276,3 +276,343 @@ test "bad path + happy path: OrchApp HTTP API authz, auto_merge persistence, ent
         }
     }
 }
+
+@derive(Eq, Show)
+struct MockK8sRecord {
+    method: str
+    path: str
+    body: str
+}
+
+layer MockK8sApi(
+    log: std.sync.Shared<std.sync.Mutex<Vec<MockK8sRecord>>>,
+    post_status: u16,
+    list_body: str,
+): K8sApiHttp {
+    fn request(method: http.Method, path: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
+        let m_str = match method {
+            .Get => "GET"
+            .Post => "POST"
+            .Delete => "DELETE"
+            _ => "OTHER"
+        }
+        std.sync.Shared.with_mutex(log, { mut items =>
+            items.push(MockK8sRecord { method: m_str.clone(), path: path.clone(), body: body.clone() })
+        })
+        if method == .Post {
+            return (post_status, r#"{"kind":"Job","metadata":{"name":"pemo-job"}}"#)
+        }
+        if method == .Get {
+            return (200, list_body.clone())
+        }
+        if method == .Delete {
+            return (200, r#"{"status":"Success"}"#)
+        }
+        (404, "{}")
+    }
+}
+
+layer MockOtlpCapture(
+    captured: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    fail_all: bool,
+): OtlpTransport {
+    fn post_json(path: str, payload: str) -> u16 fails { pemo_core.PemoError } {
+        if fail_all {
+            fail pemo_core.PemoError.make(503, "otlp_down", "simulated OTLP collector outage", true, 100)
+        }
+        std.sync.Shared.with_mutex(captured, { mut v => v.push("$path|$payload") })
+        200
+    }
+}
+
+layer MockSchedGitLab(fail_upstream: bool, version: str): SchedulerGitLabHttp {
+    fn get_source_version(connector_url: str, control_token: str, project_id: u64, paths: str, exclude: str) -> pemo_core.SourceVersionResponse fails { pemo_core.PemoError } {
+        let _ = connector_url
+        let _ = control_token
+        let _ = project_id
+        let _ = paths
+        let _ = exclude
+        if fail_upstream {
+            fail pemo_core.PemoError.make(503, "gitlab_down", "simulated GitLab outage", true, 1000)
+        }
+        pemo_core.SourceVersionResponse { r#ref: "main", base_sha: "abc123", source_version: version.clone() }
+    }
+}
+
+layer OrchTestApp(cfg: OrchConfig): http.App needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+    K8sApiHttp, SchedulerGitLabHttp, OtlpTransport,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = b
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_orch_request_with_services(cfg, req)
+    }
+}
+
+test "bad path + happy path: K8s Job executor (FR-O-02/06/08), scheduler (FR-O-01), PG TTL retention (NFR-09), OTLP & read-only dashboard (FR-O-07/NFR-08)" {
+    provide { std.sys.Host } {
+        let conn = connect_pg(TEST_PG_URL)?
+        defer pg.Conn.close(move conn)
+        clean_target(mut conn, "k8s-exec-tgt")?
+        clean_target(mut conn, "101")?
+        clean_target(mut conn, "ret-old-tgt")?
+        clean_target(mut conn, "ret-active-tgt")?
+        for i in 1..6 { clean_target(mut conn, "k8s-quota-$i")? }
+        let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+
+        // 1. Bad path: forbidden K8s spec cannot produce batch/v1 Job JSON.
+        let bad_spec = K8sJobSpec {
+            automount_service_account_token: true
+            ..build_runner_job_spec("job-bad", "pemo/runner-llm-docs:dev")
+        }
+        assert (try {
+            build_k8s_batch_job_json(bad_spec, "job-bad", "tok", "llm-docs", 600, "http://orchestrator:9000", "http://connector-gitlab:8080", "http://connector-llm:8080")?
+        }).is_err()
+
+        // 2. Happy path: valid K8s Job JSON carries all TZ FR-O-02/FR-R-10 invariants and zero DB/secret env.
+        let good_spec = build_runner_job_spec("job-good", "pemo/runner-llm-docs-python:dev")
+        let job_json = build_k8s_batch_job_json(good_spec, "job-good", "jwt-scoped", "llm-docs-python", 600, "http://orchestrator:9000", "http://connector-gitlab:8080", "http://connector-llm:8080", "http://otel:4318")?
+        assert job_json.contains("\"automountServiceAccountToken\":false")
+        assert job_json.contains("\"runtimeClassName\":\"pemo-sandbox\"")
+        assert job_json.contains("\"readOnlyRootFilesystem\":true")
+        assert job_json.contains("\"runAsNonRoot\":true")
+        assert job_json.contains("\"ttlSecondsAfterFinished\":600")
+        assert job_json.contains("\"emptyDir\"")
+        assert !job_json.contains("PEMO_DATABASE_URL")
+        assert !job_json.contains("PEMO_LLM_API_KEY")
+
+        // 3. K8s dispatch (201), idempotent 409 AlreadyExists, pod failure reconcile, and cancel DELETE.
+        let k8s_cfg = K8sExecutorConfig {
+            enabled: true
+            api_url: "http://k8s-mock:8001"
+            k8s_namespace: "pemo"
+            bearer_token: "sa-tok"
+        }
+        let j_k8s = create_or_dedupe_job(mut conn, CreateJobReq {
+            recipe: "llm-docs-python"
+            target: pemo_core.TargetSpec { key: "k8s-exec-tgt", project_id: 101, service: "orders-service", language: "python" }
+            input_version: "k8s-v1"
+            image: "pemo/runner-llm-docs-python:dev"
+        }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+
+        let k8s_log: std.sync.Shared<std.sync.Mutex<Vec<MockK8sRecord>>> = std.sync.Shared.new_mutex<Vec<MockK8sRecord>>([])
+        defer std.sync.Shared.release_mutex(move k8s_log)
+        provide { MockK8sApi(k8s_log, 201, r#"{"items":[]}"#) } {
+            let _ = dispatch_queued_k8s_jobs(mut conn, k8s_cfg, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            let _ = dispatch_queued_k8s_jobs(mut conn, k8s_cfg, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+        }
+        let pod_a1 = get_job_pod_name(mut conn, j_k8s.job_id)?
+        assert pod_a1.ends_with("-a1")
+        // Already dispatched (`pod_name IS NOT NULL`): j_k8s MUST be POSTed exactly once across both ticks!
+        let a1_posts = std.sync.Shared.with_mutex(k8s_log, { items =>
+            let c: u64 = 0
+            for it in items {
+                if it.method == "POST" && it.body.contains(j_k8s.job_id) { c += 1 }
+            }
+            c
+        })
+        assert a1_posts == 1
+
+        // Bad path: stale failed K8s Job from a different pod_name does NOT clobber current pod_a1!
+        let stale_fail_list = "{\"items\":[{\"metadata\":{\"name\":\"pemo-job-wrong-a0\",\"labels\":{\"pemo.io/job-id\":\"${j_k8s.job_id}\"}},\"status\":{\"failed\":1}}]}"
+        let _ = claim_job(mut conn, j_k8s.job_id, "runner-k8s-1")?
+        provide { MockK8sApi(k8s_log, 201, stale_fail_list) } {
+            let rec_stale = reconcile_k8s_jobs(mut conn, k8s_cfg)?
+            assert rec_stale.failed_synced == 0
+        }
+        assert get_job_context(mut conn, j_k8s.job_id)?.status == "running"
+
+        // Reconcile matching failed pod_a1 -> re-queues with pod_name=NULL, deletes failed K8s Job,
+        // and next dispatch creates attempt 2 (`-a2`) without 600s 409 deadlock!
+        let fail_list = "{\"items\":[{\"metadata\":{\"name\":\"$pod_a1\",\"labels\":{\"pemo.io/job-id\":\"${j_k8s.job_id}\"}},\"status\":{\"failed\":1}}]}"
+        provide { MockK8sApi(k8s_log, 201, fail_list) } {
+            let rec = reconcile_k8s_jobs(mut conn, k8s_cfg)?
+            assert rec.observed_jobs == 1
+            assert rec.failed_synced == 1
+            let _ = dispatch_queued_k8s_jobs(mut conn, k8s_cfg, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+        }
+        let pod_a2 = get_job_pod_name(mut conn, j_k8s.job_id)?
+        assert pod_a2.ends_with("-a2")
+
+        // Per-recipe quota (max 4) + same-target guard in single dispatch tick:
+        // Create 5 distinct-target jobs of `unit-tests` -> at most 4 receive pods in one tick!
+        let q_ids: Vec<str> = []
+        for i in 1..6 {
+            let jq = create_or_dedupe_job(mut conn, CreateJobReq {
+                recipe: "unit-tests"
+                target: target_for("k8s-quota-$i")
+                input_version: "q-v$i"
+            }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            q_ids.push(jq.job_id)
+        }
+        let q_before_r = conn.query(
+            "SELECT COUNT(*)::bigint FROM core.jobs WHERE status = 'running' OR (status = 'queued' AND pod_name IS NOT NULL)",
+            [],
+            0,
+            .None,
+        )?
+        let q_before = if q_before_r.rows.is_empty() { 0u64 } else { cell_u64(q_before_r.rows[0], 0) }
+        provide { MockK8sApi(k8s_log, 201, r#"{"items":[]}"#) } {
+            let dq = dispatch_queued_k8s_jobs(mut conn, k8s_cfg, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            assert dq.skipped_quota >= 1
+        }
+        let q_dispatched: u64 = 0
+        for qid in q_ids {
+            if !get_job_pod_name(mut conn, qid)?.is_empty() { q_dispatched += 1 }
+            cancel_job(mut conn, qid)?
+        }
+        assert q_dispatched <= 4
+        if q_before <= 4 {
+            assert q_dispatched == 4
+        }
+
+        // Cancel deletes K8s Job via DELETE .../jobs/{name}?propagationPolicy=Background.
+        let cancel_log: std.sync.Shared<std.sync.Mutex<Vec<MockK8sRecord>>> = std.sync.Shared.new_mutex<Vec<MockK8sRecord>>([])
+        defer std.sync.Shared.release_mutex(move cancel_log)
+        let orch_cfg = OrchConfig {
+            db_url: TEST_PG_URL
+            internal_secret: pemo_core.DEV_INTERNAL_SECRET
+            k8s: k8s_cfg
+            otlp_endpoint: "http://otel:4318"
+        }
+        let ctrl_tok = pemo_core.sign_job_token(
+            pemo_core.JobClaims {
+                iss: pemo_core.ISSUER
+                sub: "orchestrator-control"
+                job_id: "control"
+                recipe: "control"
+                target: target_for("k8s-exec-tgt")
+                exp: now_s + 3600
+            },
+            pemo_core.DEV_INTERNAL_SECRET,
+        )?
+        let ctrl_hdr = "Authorization: Bearer $ctrl_tok\r\n"
+
+        // 4. OTLP export + non-blocking outage + redaction + read-only dashboard (405 on POST, zero secrets).
+        let otlp_cap: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move otlp_cap)
+        let redacted_trace = pemo_core.encode_otlp_traces_json("pemo-test", [pemo_core.OtlpSpan {
+            trace_id: "abc"
+            span_id: "span1"
+            name: "op"
+            start_time_unix_nano: 100
+            end_time_unix_nano: 200
+            status_ok: true
+            attributes: [
+                pemo_core.OtlpAttr { key: "api_key", value: "sk-super-secret" }
+                pemo_core.OtlpAttr { key: "pemo.recipe", value: "llm-docs" }
+            ]
+        }])
+        assert !redacted_trace.contains("sk-super-secret")
+        assert redacted_trace.contains("<REDACTED>")
+        assert redacted_trace.contains("resourceSpans")
+
+        // OTLP failure must NOT break job cancel or step writes!
+        provide { MockK8sApi(cancel_log, 201, r#"{"items":[]}"#), MockSchedGitLab(false, "sv-1"), MockOtlpCapture(otlp_cap, true), OrchTestApp(orch_cfg) } {
+            let resp = http.call(.Post, "/v1/jobs/${j_k8s.job_id}/cancel", ctrl_hdr, "")
+            assert resp.status == 200
+        }
+        let del_seen = std.sync.Shared.with_mutex(cancel_log, { items =>
+            let found = false
+            for it in items {
+                if it.method == "DELETE" && it.path.contains("propagationPolicy=Background") { found = true }
+            }
+            found
+        })
+        assert del_seen
+
+        // OTLP capture succeeds on step save & dashboard is strictly read-only with all states + zero secrets.
+        let j_dash = create_or_dedupe_job(mut conn, CreateJobReq {
+            recipe: "llm-docs"
+            target: target_for("ret-active-tgt")
+            input_version: "dash-v1"
+        }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+        let _ = claim_job(mut conn, j_dash.job_id, "r-dash")?
+        provide { MockK8sApi(cancel_log, 201, r#"{"items":[]}"#), MockSchedGitLab(false, "sv-1"), MockOtlpCapture(otlp_cap, false), OrchTestApp(orch_cfg) } {
+            let run_hdr = "Authorization: Bearer ${j_dash.job_token}\r\n"
+            assert http.call(
+                .Post,
+                "/v1/jobs/${j_dash.job_id}/steps",
+                run_hdr,
+                r#"{"runner_id":"r-dash","step_name":"generate","step_order":2,"input_hash":"h1","status":"completed","output_json":"{}","tokens_used":42,"cost_usd":0.0042}"#,
+            ).status == 200
+
+            // Bad paths: dashboard requires control JWT by default (401 unauthenticated, 403 runner token, 405 POST/DELETE)!
+            assert http.call(.Get, "/api/v1/dashboard", "", "").status == 401
+            assert http.call(.Get, "/api/v1/dashboard", run_hdr, "").status == 403
+            assert http.call(.Get, "/api/v1/dashboard/jobs/${j_dash.job_id}", run_hdr, "").status == 403
+            assert http.call(.Post, "/dashboard", ctrl_hdr, "").status == 405
+            assert http.call(.Delete, "/api/v1/dashboard", ctrl_hdr, "").status == 405
+
+            let d_json_r = http.call(.Get, "/api/v1/dashboard", ctrl_hdr, "")
+            assert d_json_r.status == 200
+            let d_json_body = match d_json_r.body { .Text(t) => t.clone(), _ => "" }
+            assert d_json_body.contains("\"read_only\":true")
+            assert d_json_body.contains(j_dash.job_id)
+            assert d_json_body.contains(j_k8s.job_id)
+            assert !d_json_body.contains(pemo_core.DEV_INTERNAL_SECRET)
+            assert !d_json_body.contains("job_token")
+
+            let d_html_r = http.call(.Get, "/dashboard", ctrl_hdr, "")
+            assert d_html_r.status == 200
+            let d_html_body = match d_html_r.body { .Text(t) => t.clone(), _ => "" }
+            assert d_html_body.contains("PeMo Read-Only Dashboard")
+            assert d_html_body.contains(j_dash.job_id)
+        }
+        let otlp_ok = std.sync.Shared.with_mutex(otlp_cap, { v =>
+            let has_canonical_tid = false
+            for entry in v {
+                if entry.contains(j_dash.trace_id) { has_canonical_tid = true }
+            }
+            v.len() >= 2 && has_canonical_tid
+        })
+        assert otlp_ok
+
+        // 5. Scheduler bad paths (invalid schedule, upstream outage) + happy path (trigger + dedupe).
+        let bad_sched = SchedulerConfig { enabled: true, interval_sec: 0, repos_spec: "101:orders-service:python" }
+        assert (try { validate_scheduler_config(bad_sched)? }).is_err()
+        let bad_lang_sched = SchedulerConfig { enabled: true, interval_sec: 60, repos_spec: "101:orders-service:perl" }
+        assert (try { validate_scheduler_config(bad_lang_sched)? }).is_err()
+
+        let good_sched = SchedulerConfig { enabled: true, interval_sec: 60, repos_spec: "101:sched-svc:python" }
+        provide { MockSchedGitLab(true, "sv-x") } {
+            let r_fail = run_scheduler_tick(mut conn, good_sched, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            assert r_fail.failed == 1
+            assert r_fail.triggered == 0
+        }
+        provide { MockSchedGitLab(false, "sv-sched-1") } {
+            let r1 = run_scheduler_tick(mut conn, good_sched, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            assert r1.triggered == 1
+            let r2 = run_scheduler_tick(mut conn, good_sched, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+            assert r2.triggered == 0
+            assert r2.deduped == 1
+        }
+
+        // 6. PG TTL Retention (NFR-09): deletes expired terminal jobs & artifacts, NEVER deletes active running jobs!
+        let j_old = create_or_dedupe_job(mut conn, CreateJobReq {
+            recipe: "llm-docs"
+            target: target_for("ret-old-tgt")
+            input_version: "old-v1"
+        }, pemo_core.DEV_INTERNAL_SECRET, now_s)?
+        let _ = claim_job(mut conn, j_old.job_id, "r-old")?
+        let _ = save_artifact(mut conn, j_old.job_id, "gen", "text/plain", std.bytes.of_str("expired-blob").view_of())?
+        complete_job(mut conn, j_old.job_id, "r-old", "completed")?
+        let _ = conn.exec("UPDATE core.artifacts SET retain_until = NOW() - INTERVAL '1 day' WHERE job_id = $1", [pg.Param.text(j_old.job_id)], 0, .None)?
+        let _ = conn.exec("UPDATE core.jobs SET retain_until = NOW() - INTERVAL '1 day' WHERE job_id = $1", [pg.Param.text(j_old.job_id)], 0, .None)?
+        // Also expire retain_until on ACTIVE running job j_dash -> retention MUST NOT delete it!
+        let _ = conn.exec("UPDATE core.jobs SET retain_until = NOW() - INTERVAL '1 day' WHERE job_id = $1", [pg.Param.text(j_dash.job_id)], 0, .None)?
+
+        let ret = run_pg_ttl_retention(mut conn)?
+        assert ret.artifacts_deleted >= 1
+        assert ret.jobs_deleted >= 1
+        assert (try { get_job_context(mut conn, j_old.job_id)? }).is_err()
+        assert get_job_context(mut conn, j_dash.job_id)?.status == "running"
+
+        // Clean up active test job and scheduler test job so repeated runs stay hermetic.
+        cancel_job(mut conn, j_dash.job_id)?
+        clean_target(mut conn, "101")?
+    }
+}

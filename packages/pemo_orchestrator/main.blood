@@ -1,25 +1,126 @@
 namespace pemo_orchestrator
 
+fn parse_env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? ""
+    if raw.trim().is_empty() { return fallback }
+    try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed {} => fallback
+        std.Overflow {} => fallback
+    }
+}
+
+fn run_background_maintenance(
+    cfg: OrchConfig,
+    now_ms: u64,
+    mut last_k8s_ms: u64,
+    mut last_sched_ms: u64,
+    mut last_ret_ms: u64,
+    retention_interval_ms: u64,
+) -> (u64, u64, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let now_sec = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+
+    // 1. K8s dispatch + reconcile every 3s when enabled (FR-O-02, FR-O-06, FR-O-08).
+    if cfg.k8s.enabled && (last_k8s_ms == 0 || now_ms >= last_k8s_ms + 3000) {
+        last_k8s_ms = now_ms
+        try {
+            let conn = connect_pg(cfg.db_url)?
+            defer pg.Conn.close(move conn)
+            provide { K8sApiHttp.Live(cfg.k8s.api_url, cfg.k8s.bearer_token, cfg.k8s.ca_pem) } {
+                let rec = reconcile_k8s_jobs(mut conn, cfg.k8s)?
+                let disp = dispatch_queued_k8s_jobs(mut conn, cfg.k8s, cfg.internal_secret, now_sec)?
+                if disp.dispatched > 0 || rec.failed_synced > 0 || rec.leases_reclaimed > 0 {
+                    std.sys.Stdio.eprintln("pemo-orchestrator k8s tick: dispatched=${disp.dispatched} failed_synced=${rec.failed_synced} leases=${rec.leases_reclaimed}")
+                }
+            }
+        } catch {
+            e => std.sys.Stdio.eprintln("pemo-orchestrator k8s tick error (${e.code}): ${e.message}")
+        }
+    }
+
+    // 2. Background scheduler tick on configured interval (FR-O-01).
+    if cfg.scheduler.enabled && (last_sched_ms == 0 || now_ms >= last_sched_ms + cfg.scheduler.interval_sec * 1000) {
+        last_sched_ms = now_ms
+        try {
+            let conn = connect_pg(cfg.db_url)?
+            defer pg.Conn.close(move conn)
+            provide { SchedulerGitLabHttp.Live } {
+                let rep = run_scheduler_tick(mut conn, cfg.scheduler, cfg.internal_secret, now_sec)?
+                if rep.triggered > 0 || rep.failed > 0 {
+                    std.sys.Stdio.eprintln("pemo-orchestrator scheduler tick: triggered=${rep.triggered} deduped=${rep.deduped} failed=${rep.failed}")
+                }
+            }
+        } catch {
+            e => std.sys.Stdio.eprintln("pemo-orchestrator scheduler tick error (${e.code}): ${e.message}")
+        }
+    }
+
+    // 3. Periodic PostgreSQL TTL retention cleanup (NFR-09).
+    if retention_interval_ms > 0 && (last_ret_ms == 0 || now_ms >= last_ret_ms + retention_interval_ms) {
+        last_ret_ms = now_ms
+        try {
+            let conn = connect_pg(cfg.db_url)?
+            defer pg.Conn.close(move conn)
+            let rep = run_pg_ttl_retention(mut conn)?
+            let total = rep.artifacts_deleted + rep.jobs_deleted + rep.actions_deleted + rep.connector_runs_deleted
+            if total > 0 {
+                std.sys.Stdio.eprintln("pemo-orchestrator retention: artifacts=${rep.artifacts_deleted} jobs=${rep.jobs_deleted} actions=${rep.actions_deleted} runs=${rep.connector_runs_deleted}")
+            }
+        } catch {
+            e => std.sys.Stdio.eprintln("pemo-orchestrator retention error (${e.code}): ${e.message}")
+        }
+    }
+
+    (last_k8s_ms, last_sched_ms, last_ret_ms)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let db_url = std.sys.Env.var("PEMO_DATABASE_URL") ?? "postgres://pemo:pemo@127.0.0.1:15432/pemo?sslmode=disable"
         let secret = std.sys.Env.var("PEMO_INTERNAL_SECRET") ?? pemo_core.DEV_INTERNAL_SECRET
-        let port_str = std.sys.Env.var("PEMO_ORCHESTRATOR_PORT") ?? "9000"
-        let port = try {
-            std.num.parse_u64(port_str)?.to_u16()
-        } catch {
-            std.Malformed {} => 9000u16
-            std.Overflow {} => 9000u16
+        let port = parse_env_u64("PEMO_ORCHESTRATOR_PORT", 9000).to_u16()
+        let k8s_cfg = load_k8s_executor_config()
+        let sched_cfg = load_scheduler_config()
+        let otlp_endpoint = std.sys.Env.var("PEMO_OTEL_EXPORTER_OTLP_ENDPOINT") ?? (std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "")
+        let dashboard_public = (std.sys.Env.var("PEMO_DASHBOARD_PUBLIC") ?? "0") == "1"
+        let retention_interval_sec = parse_env_u64("PEMO_RETENTION_INTERVAL_SEC", 3600)
+        let retention_interval_ms = retention_interval_sec * 1000
+
+        let cfg = OrchConfig {
+            db_url
+            internal_secret: secret
+            k8s: k8s_cfg.clone()
+            scheduler: sched_cfg.clone()
+            otlp_endpoint: otlp_endpoint.clone()
+            dashboard_public
         }
-        let cfg = OrchConfig { db_url, internal_secret: secret }
+
+        let last_k8s_ms: u64 = 0
+        let last_sched_ms: u64 = 0
+        let last_ret_ms: u64 = 0
+
         try {
-            provide { OrchApp(cfg) } {
+            provide { OrchApp(cfg.clone()) } {
                 let listener = http.listen_on(http.ANY_ADDR, port)?
                 defer { std.sys.Net.close(move listener) ?? () }
                 let signals = std.sys.Signals.open([.Int, .Term])?
                 defer { signals.close() ?? () }
-                std.sys.Stdio.eprintln("pemo-orchestrator listening on 0.0.0.0:$port")
-                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+                let exec_label = if k8s_cfg.enabled { "k8s(${k8s_cfg.api_url})" } else { "local" }
+                std.sys.Stdio.eprintln("pemo-orchestrator listening on 0.0.0.0:$port executor=$exec_label scheduler=${sched_cfg.enabled} otlp=${!otlp_endpoint.is_empty()}")
+                let opts = http.ServeOptions { tick_ms: .Some(1000) }
+                http.serve_on_signals(listener, signals, opts, { now_ms =>
+                    let (nk, ns, nr) = run_background_maintenance(
+                        cfg.clone(),
+                        now_ms,
+                        mut last_k8s_ms,
+                        mut last_sched_ms,
+                        mut last_ret_ms,
+                        retention_interval_ms,
+                    )
+                    last_k8s_ms = nk
+                    last_sched_ms = ns
+                    last_ret_ms = nr
+                    .Continue
+                })?
             }
             0
         } catch {

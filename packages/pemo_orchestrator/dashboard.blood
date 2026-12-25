@@ -1,0 +1,226 @@
+namespace pemo_orchestrator
+
+// OTLP/HTTP best-effort exporter service (FR-O-07, NFR-08) and minimal read-only operator dashboard.
+
+pub service OtlpTransport {
+    fn post_json(path: str, payload: str) -> u16 fails { pemo_core.PemoError }
+}
+
+pub layer OtlpTransport.Noop: OtlpTransport {
+    fn post_json(path: str, payload: str) -> u16 fails { pemo_core.PemoError } {
+        let _ = path
+        let _ = payload
+        200
+    }
+}
+
+pub layer OtlpTransport.Live(endpoint: str): OtlpTransport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn post_json(path: str, payload: str) -> u16 fails { pemo_core.PemoError } {
+        if endpoint.trim().is_empty() { return 200 }
+        let base = if endpoint.ends_with("/") { endpoint[0..(endpoint.len() - 1)].clone() } else { endpoint.clone() }
+        let url = "$base$path"
+        let is_http = base.starts_with("http://")
+        let fetch_cfg = http.ClientFetchConfig { allow_http: is_http, allow_private_ips: true }
+        let req = http.ClientRequest.new(.Post, url).with_json_body(payload)
+        let resp = try {
+            provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                http.Client.execute(req)?
+            }
+        } catch {
+            e => fail pemo_core.PemoError.make(503, "otlp_unreachable", "OTLP export failed: $e", true, 500)
+        }
+        resp.status
+    }
+}
+
+/// Best-effort OTLP trace + metric emission for orchestrator lifecycle events (never blocks or fails a job!).
+pub fn emit_orch_telemetry(
+    event_name: str,
+    job_id: str,
+    trace_id: str,
+    recipe: str,
+    target_key: str,
+    status: str,
+    tokens: u64,
+    cost_usd: f64,
+    status_ok: bool,
+) -> () needs { std.sys.Clock, std.sys.Stdio, OtlpTransport } {
+    let now_ns = std.sys.Clock.now()
+    let span = pemo_core.OtlpSpan {
+        trace_id: trace_id.clone()
+        span_id: pemo_core.make_span_id_hex16("$job_id:$event_name:$now_ns")
+        name: "pemo.orchestrator.$event_name"
+        start_time_unix_nano: now_ns
+        end_time_unix_nano: now_ns + 1_000_000
+        status_ok
+        attributes: [
+            pemo_core.OtlpAttr { key: "pemo.job_id", value: job_id.clone() }
+            pemo_core.OtlpAttr { key: "pemo.recipe", value: recipe.clone() }
+            pemo_core.OtlpAttr { key: "pemo.target_key", value: target_key.clone() }
+            pemo_core.OtlpAttr { key: "pemo.status", value: status.clone() }
+            pemo_core.OtlpAttr { key: "pemo.tokens", value: "$tokens" }
+            pemo_core.OtlpAttr { key: "pemo.cost_usd", value: "$cost_usd" }
+        ]
+    }
+    let trace_body = pemo_core.encode_otlp_traces_json("pemo-orchestrator", [span])
+    try {
+        let _ = OtlpTransport.post_json("/v1/traces", trace_body)?
+    } catch {
+        e => std.sys.Stdio.eprintln("pemo-orchestrator: OTLP trace export skipped (${e.code}): ${e.message}")
+    }
+
+    let metrics: Vec<pemo_core.OtlpMetricPoint> = [
+        pemo_core.OtlpMetricPoint {
+            name: "pemo.jobs.events"
+            unit: "1"
+            value_int: 1
+            time_unix_nano: now_ns
+            attributes: [
+                pemo_core.OtlpAttr { key: "pemo.event", value: event_name.clone() }
+                pemo_core.OtlpAttr { key: "pemo.recipe", value: recipe.clone() }
+                pemo_core.OtlpAttr { key: "pemo.status", value: status.clone() }
+            ]
+        }
+    ]
+    if tokens > 0 {
+        metrics.push(pemo_core.OtlpMetricPoint {
+            name: "pemo.llm.tokens"
+            unit: "tokens"
+            value_int: tokens.to_i64()
+            time_unix_nano: now_ns
+            attributes: [
+                pemo_core.OtlpAttr { key: "pemo.recipe", value: recipe.clone() }
+            ]
+        })
+    }
+    let metric_body = pemo_core.encode_otlp_metrics_json("pemo-orchestrator", metrics)
+    try {
+        let _ = OtlpTransport.post_json("/v1/metrics", metric_body)?
+    } catch {
+        e => std.sys.Stdio.eprintln("pemo-orchestrator: OTLP metric export skipped (${e.code}): ${e.message}")
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DashboardStatusCounts {
+    pub queued: u64 = 0
+    pub running: u64 = 0
+    pub completed: u64 = 0
+    pub noop: u64 = 0
+    pub awaiting_review: u64 = 0
+    pub stale_base: u64 = 0
+    pub failed: u64 = 0
+    pub cancelled: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DashboardJobRow {
+    pub job_id: str
+    pub recipe: str
+    pub target_key: str
+    pub status: str
+    pub attempt: u64
+    pub pod_name: str
+    pub trace_id: str
+    pub tokens: u64
+    pub cost_usd: f64
+    pub error_code: str
+    pub created_at: str
+    pub finished_at: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DashboardSummary {
+    pub read_only: bool = true
+    pub total_jobs: u64 = 0
+    pub total_tokens: u64 = 0
+    pub total_cost_usd: f64 = 0.0
+    pub counts: DashboardStatusCounts = DashboardStatusCounts {}
+    pub recent_jobs: Vec<DashboardJobRow> = []
+}
+
+/// Queries PostgreSQL for the read-only operator dashboard (FR-O-07, NFR-08).
+/// Strictly excludes any secrets, JWTs, or mutating actions; surfaces ALL 8 job states.
+pub fn get_dashboard_summary(mut conn: pg.Conn, limit: u64 = 50) -> DashboardSummary needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let counts_q = try {
+        conn.query(
+            "SELECT status, COUNT(*)::bigint, COALESCE(SUM((usage_json->>'tokens')::bigint), 0)::bigint, COALESCE(SUM((usage_json->>'cost_usd')::double precision), 0.0) FROM core.jobs GROUP BY status",
+            [],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+
+    let summary = DashboardSummary {}
+    for r in counts_q.rows {
+        let st = cell_str(r, 0)
+        let cnt = cell_u64(r, 1)
+        let toks = cell_u64(r, 2)
+        let cost = cell_f64(r, 3)
+        summary.total_jobs += cnt
+        summary.total_tokens += toks
+        summary.total_cost_usd += cost
+        if st == "queued" { summary.counts.queued = cnt }
+        else if st == "running" { summary.counts.running = cnt }
+        else if st == "completed" { summary.counts.completed = cnt }
+        else if st == "noop" { summary.counts.noop = cnt }
+        else if st == "awaiting_review" { summary.counts.awaiting_review = cnt }
+        else if st == "stale_base" { summary.counts.stale_base = cnt }
+        else if st == "failed" { summary.counts.failed = cnt }
+        else if st == "cancelled" { summary.counts.cancelled = cnt }
+    }
+
+    let lim_s = "$limit"
+    let rows_q = try {
+        conn.query(
+            "SELECT job_id, recipe, target_key, status, attempt, COALESCE(pod_name, ''), trace_id, COALESCE((usage_json->>'tokens')::bigint, 0), COALESCE((usage_json->>'cost_usd')::double precision, 0.0), COALESCE(error_code, ''), created_at::text, COALESCE(finished_at::text, '') FROM core.jobs ORDER BY created_at DESC LIMIT $1::int",
+            [pg.Param.text(lim_s)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+
+    for r in rows_q.rows {
+        summary.recent_jobs.push(DashboardJobRow {
+            job_id: cell_str(r, 0)
+            recipe: cell_str(r, 1)
+            target_key: cell_str(r, 2)
+            status: cell_str(r, 3)
+            attempt: cell_u64(r, 4)
+            pod_name: cell_str(r, 5)
+            trace_id: cell_str(r, 6)
+            tokens: cell_u64(r, 7)
+            cost_usd: cell_f64(r, 8)
+            error_code: cell_str(r, 9)
+            created_at: cell_str(r, 10)
+            finished_at: cell_str(r, 11)
+        })
+    }
+    summary
+}
+
+priv fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+}
+
+/// Renders a minimal self-contained read-only HTML dashboard (zero external CDN, zero JS mutations).
+pub fn render_dashboard_html(sum: DashboardSummary) -> str {
+    let rows_html: Vec<str> = []
+    for j in sum.recent_jobs {
+        let jid = escape_html(j.job_id)
+        let rec = escape_html(j.recipe)
+        let tgt = escape_html(j.target_key)
+        let st = escape_html(j.status)
+        let pod = escape_html(j.pod_name)
+        let tid = escape_html(j.trace_id)
+        let err = escape_html(j.error_code)
+        rows_html.push(
+            "<tr><td><a href=\"/api/v1/dashboard/jobs/$jid\">$jid</a></td><td>$rec</td><td>$tgt</td><td>$st</td><td>${j.attempt}</td><td>$pod</td><td>$tid</td><td>${j.tokens}</td><td>${j.cost_usd}</td><td>$err</td></tr>"
+        )
+    }
+    let body_rows = std.text.join(rows_html, "\n")
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>PeMo Read-Only Dashboard</title><style>body{font-family:monospace;margin:20px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:6px;text-align:left}th{background:#f4f4f4}</style></head><body><h1>PeMo Read-Only Dashboard</h1><p>Total: ${sum.total_jobs} | queued=${sum.counts.queued} running=${sum.counts.running} completed=${sum.counts.completed} noop=${sum.counts.noop} awaiting_review=${sum.counts.awaiting_review} stale_base=${sum.counts.stale_base} failed=${sum.counts.failed} cancelled=${sum.counts.cancelled} | tokens=${sum.total_tokens} | cost_usd=${sum.total_cost_usd} | <a href=\"/api/v1/dashboard\">JSON</a></p><table><thead><tr><th>Job ID</th><th>Recipe</th><th>Target</th><th>Status</th><th>Attempt</th><th>Pod</th><th>Trace ID</th><th>Tokens</th><th>Cost USD</th><th>Error</th></tr></thead><tbody>$body_rows</tbody></table></body></html>"
+}

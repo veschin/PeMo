@@ -20,7 +20,7 @@ pub layer InProcessMesh(
     gl_cfg: pemo_connector.ConnectorServerConfig,
     llm_cfg: pemo_connector.ConnectorServerConfig,
 ): pemo_runner.ServiceHttp needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
     pemo_connector.UpstreamHttp,
 } {
     fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {
@@ -58,7 +58,7 @@ pub layer SplitUpstreamMesh(
     llm_cfg: pemo_connector.ConnectorServerConfig,
     real_llm_base_url: str,
 ): pemo_runner.ServiceHttp needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
     http.App, http.Client,
 } {
     fn call_json(base_url: str, method: http.Method, path: str, bearer_token: str, idem_key: str, body: str) -> (u16, str) fails { pemo_core.PemoError } {

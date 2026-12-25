@@ -229,6 +229,190 @@ test "bad path + happy path: permissions, idempotency conflict, crash reconcilia
     }
 }
 
+test "bad path + happy path: connector-llm FR-L-02 (streaming SSE, tool-calling, image input) and facts TTL retention (NFR-09)" {
+    provide { std.sys.Host, pemo_mocks.MockApp, UpstreamHttp.FromApp } {
+        let _ = http.call(.Post, "/_admin/reset", "Host: mock-llm\r\nAuthorization: Bearer pemo-fixture-token\r\n")
+
+        // 1. Bad paths: invalid image scheme rejected before any upstream call; malformed SSE rejected; secret redacted in SSE error.
+        let bad_img = try {
+            llm_chat_completions_ext(
+                pemo_core.FIXTURE_TOKEN,
+                "pemo-chat",
+                "sys",
+                "describe",
+                "low",
+                pemo_core.Budget {},
+                0,
+                0.0,
+                false,
+                [],
+                "",
+                [LlmImageInput { url: "file:///etc/passwd" }],
+                "",
+            )?
+        }
+        assert bad_img.is_err()
+
+        let bad_sse = try { parse_openai_sse("not-sse-payload", "sk-secret-1234")? }
+        assert bad_sse.is_err()
+
+        // Bad path: truncated SSE missing `data: [DONE]` MUST be rejected.
+        let trunc_sse = try {
+            parse_openai_sse("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n", "sk-secret-1234")?
+        }
+        assert trunc_sse.is_err()
+
+        // Bad path: tool_calls index >= MAX_TOOL_CALL_INDEX (OOM DoS guard) MUST be rejected.
+        let oom_tc_sse = try {
+            parse_openai_sse("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1000000,\"id\":\"x\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n", "sk-secret-1234")?
+        }
+        assert oom_tc_sse.is_err()
+
+        // Bad path: raw JSON injection or empty tool name in LlmToolSpec MUST be rejected (400 invalid_tool_spec).
+        assert (try { validate_llm_tools([LlmToolSpec { name: "", parameters_json: "{}" }])? }).is_err()
+        assert (try { validate_llm_tools([LlmToolSpec { name: "ok", parameters_json: r#"{},"model":"injected""# }])? }).is_err()
+
+        // Happy path: SSE with `"error": null` is NOT falsely treated as an upstream error.
+        let (null_err_c, _, _, _, _, _) = parse_openai_sse("data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n", "sk-secret-1234")?
+        assert null_err_c == "ok"
+
+        let err_sse = try {
+            parse_openai_sse("data: {\"error\":{\"message\":\"auth failed for sk-secret-1234\"}}\n\n", "sk-secret-1234")?
+        }
+        assert err_sse.is_err()
+        match err_sse {
+            .Err(e) => {
+                assert !e.message.contains("sk-secret-1234")
+                assert e.message.contains("<REDACTED>")
+            }
+            .Ok(_) => assert false
+        }
+
+        // 2. Happy path: streaming SSE (`stream: true`) accumulates content, reasoning_content, and usage.
+        let st_res = llm_chat_completions_ext(
+            pemo_core.FIXTURE_TOKEN,
+            "pemo-chat",
+            "Generate docs/llm/ files as JSON",
+            "def total(prices): return sum(prices)",
+            "low",
+            pemo_core.Budget {},
+            0,
+            0.0,
+            true,
+            [],
+            "",
+            [],
+            "json_object",
+        )?
+        assert st_res.streamed
+        assert st_res.content.contains("docs/llm/overview.md")
+        assert st_res.reasoning_content == "analyzed"
+        assert st_res.total_tokens == 165
+
+        // 3. Happy path: tool-calling (both non-streaming JSON and streaming SSE delta.tool_calls).
+        let tools: Vec<LlmToolSpec> = [LlmToolSpec {
+            name: "read_symbol"
+            description: "Read a code symbol"
+            parameters_json: r#"{"type":"object","properties":{"name":{"type":"string"}}}"#
+        }]
+        let tc_json = llm_chat_completions_ext(
+            pemo_core.FIXTURE_TOKEN,
+            "pemo-chat",
+            "Use tools",
+            "def total(prices): return sum(prices)",
+            "low",
+            pemo_core.Budget {},
+            0,
+            0.0,
+            false,
+            tools.clone(),
+            "auto",
+            [],
+            "",
+        )?
+        assert tc_json.tool_calls.len() == 1
+        assert tc_json.tool_calls[0].name == "read_symbol"
+        assert tc_json.tool_calls[0].arguments.contains("orders-service")
+
+        let tc_sse = llm_chat_completions_ext(
+            pemo_core.FIXTURE_TOKEN,
+            "pemo-chat",
+            "Use tools",
+            "def total(prices): return sum(prices)",
+            "low",
+            pemo_core.Budget {},
+            0,
+            0.0,
+            true,
+            tools,
+            "auto",
+            [LlmImageInput { url: "data:image/png;base64,iVBORw0KGgo=", detail: "low" }],
+            "",
+        )?
+        assert tc_sse.streamed
+        assert tc_sse.tool_calls.len() == 1
+        assert tc_sse.tool_calls[0].name == "read_symbol"
+        assert tc_sse.tool_calls[0].arguments.contains("\"images\":1")
+
+        // 4. Happy path: multimodal image input without tools via ConnectorApp HTTP + SSE relay (`Accept: text/event-stream`).
+        let tok = pemo_core.sign_job_token(sample_claims("job-llm-ext", 101), pemo_core.DEV_INTERNAL_SECRET)?
+        let srv_cfg = ConnectorServerConfig {
+            mode: "llm"
+            db_url: TEST_PG_URL
+            internal_secret: pemo_core.DEV_INTERNAL_SECRET
+            gitlab_token: ""
+            llm_api_key: pemo_core.FIXTURE_TOKEN
+            llm_model: "pemo-chat"
+        }
+        provide { ConnectorApp(srv_cfg) } {
+            let req_body = std.json.encode(OpLlmChatReq {
+                system_prompt: "Analyze screenshot"
+                user_prompt: "What is in this diagram?"
+                reasoning_effort: "low"
+                budget: pemo_core.Budget {}
+                stream: true
+                images: [LlmImageInput { url: "https://example.internal/arch.png", detail: "high" }]
+            })
+            let r = http.call(
+                .Post,
+                "/v1/op/chat_completions",
+                "Authorization: Bearer $tok\r\nAccept: text/event-stream\r\n",
+                req_body,
+            )
+            assert r.status == 200
+            let body_txt = match r.body { .Text(t) => t.clone(), _ => "" }
+            assert body_txt.contains("data:")
+            assert body_txt.contains("images_seen")
+            assert body_txt.contains("[DONE]")
+        }
+
+        // 5. Facts TTL retention (NFR-09): deletes facts marked missing > 30 days ago, keeps active facts.
+        // Uses dedicated test table so parallel `TRUNCATE facts.gitlab_repository` in other tests never races.
+        let cfg = pg.Config.from_url(TEST_PG_URL)?
+        let conn = pg.connect(cfg)?
+        defer pg.Conn.close(move conn)
+        let _ = conn.simple_query(
+            "CREATE SCHEMA IF NOT EXISTS facts; CREATE TABLE IF NOT EXISTS facts.gitlab_ttl_test (entity_key TEXT PRIMARY KEY, payload_json JSONB NOT NULL, version_hash TEXT NOT NULL, change_kind TEXT NOT NULL, missing_since TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
+        )?
+        let _ = conn.exec(
+            "INSERT INTO facts.gitlab_ttl_test (entity_key, payload_json, version_hash, change_kind, missing_since) VALUES ('999-expired', '{\"project_id\":999}'::jsonb, 'h-exp', 'missing', NOW() - INTERVAL '31 days') ON CONFLICT (entity_key) DO UPDATE SET missing_since = NOW() - INTERVAL '31 days'",
+            [],
+            0,
+            .None,
+        )?
+        let _ = conn.exec(
+            "INSERT INTO facts.gitlab_ttl_test (entity_key, payload_json, version_hash, change_kind, missing_since) VALUES ('998-active', '{\"project_id\":998}'::jsonb, 'h-act', 'unchanged', NULL) ON CONFLICT (entity_key) DO UPDATE SET missing_since = NULL",
+            [],
+            0,
+            .None,
+        )?
+        let purged = purge_expired_missing_facts(mut conn, "facts.gitlab_ttl_test", 30)?
+        assert purged >= 1
+        let active_left = conn.query("SELECT COUNT(*)::bigint FROM facts.gitlab_ttl_test WHERE entity_key = '998-active'", [], 0, .None)?
+        assert cell_u64(active_left.rows[0], 0) == 1
+    }
+}
+
 test "ZAI live provider smoke (gated by PEMO_REAL_LLM=1; FR-ZAI-01)" {
     provide { std.sys.Host } {
         let enabled = (std.sys.Env.var("PEMO_REAL_LLM") ?? "0") == "1"

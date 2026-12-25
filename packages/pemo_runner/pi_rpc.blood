@@ -1,0 +1,244 @@
+namespace pemo_runner
+
+// Optional Pi JSON-RPC 2.0 subprocess over stdio (FR-R-11) and runner OTLP trace exporter (FR-R-14).
+// Pi is ONLY started when `PEMO_PI_CMD` is configured; default execution uses direct connector-llm HTTP.
+
+@derive(std.Json, Eq, Show)
+struct PiRpcParams {
+    system_prompt: str
+    user_prompt: str
+    reasoning_effort: str
+    connector_llm_url: str
+    job_id: str
+}
+
+@derive(std.Json, Eq, Show)
+struct PiRpcRequest {
+    jsonrpc: str = "2.0"
+    id: u64 = 1
+    method: str = "pemo.chat"
+    params: PiRpcParams
+}
+
+@derive(std.Json, Eq, Show)
+struct PiRpcErrorObj {
+    code: i64 = -32000
+    message: str = "pi rpc error"
+}
+
+@derive(std.Json, Eq, Show)
+struct PiRpcResultObj {
+    content: str = ""
+    reasoning_content: str = ""
+    total_tokens: u64 = 0
+    cost_usd: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+struct PiRpcResponse {
+    jsonrpc: str = "2.0"
+    id: u64 = 0
+    result: Option<PiRpcResultObj> = .None
+    error: Option<PiRpcErrorObj> = .None
+}
+
+/// Splits a command string into executable + arguments (whitespace-delimited, skipping empty tokens).
+priv fn split_cmd_line(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in raw.trim().split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// Invokes an optional Pi JSON-RPC subprocess over stdin/stdout (FR-R-11).
+/// Strictly scrubs child environment: passes ONLY connector URLs + job JWT + PATH/HOME;
+/// ZERO database URLs, ZERO external API keys, ZERO internal signing secret.
+pub fn invoke_pi_rpc(
+    pi_cmd: str,
+    cfg: RunnerHttpConfig,
+    system_prompt: str,
+    user_prompt: str,
+    reasoning_effort: str,
+    timeout_ns: u64 = 30_000_000_000,
+) -> pemo_runner_sdk.LlmCompletion needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { pemo_core.PemoError } {
+    let argv = split_cmd_line(pi_cmd)
+    if argv.is_empty() {
+        fail pemo_core.PemoError.make(400, "pi_cmd_empty", "PEMO_PI_CMD is empty")
+    }
+    let prog = argv[0].clone()
+    let args: Vec<str> = []
+    for i in 1..argv.len() { args.push(argv[i].clone()) }
+
+    let inherited_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let inherited_tmpdir = std.sys.Env.var("TMPDIR") ?? "/workspace"
+    let inherited_home = std.sys.Env.var("HOME") ?? "/workspace"
+    let safe_env: Vec<str> = [
+        "PATH=$inherited_path"
+        "TMPDIR=$inherited_tmpdir"
+        "HOME=$inherited_home"
+        "PEMO_JOB_ID=${cfg.job_id}"
+        "PEMO_JOB_TOKEN=${cfg.job_token}"
+        "PEMO_ORCHESTRATOR_URL=${cfg.orchestrator_url}"
+        "PEMO_CONNECTOR_LLM_URL=${cfg.connector_llm_url}"
+    ]
+    let cmd = std.sys.Command {
+        args
+        env: .Some(safe_env)
+        timeout_ns
+        ..std.sys.command(prog)
+    }
+
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { .. } => fail pemo_core.PemoError.make(503, "pi_spawn_failed", "failed to spawn Pi RPC subprocess")
+    }
+
+    let req_line = "${std.json.encode(PiRpcRequest {
+        params: PiRpcParams {
+            system_prompt: system_prompt.clone()
+            user_prompt: user_prompt.clone()
+            reasoning_effort: reasoning_effort.clone()
+            connector_llm_url: cfg.connector_llm_url.clone()
+            job_id: cfg.job_id.clone()
+        }
+    })}\n"
+
+    let write_ok = try {
+        child.write_all(std.bytes.of_str(req_line).view_of())?
+        child.close_stdin()
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        child.abort()
+        fail pemo_core.PemoError.make(502, "pi_rpc_write_failed", "failed to write JSON-RPC request to Pi subprocess", true, 500)
+    }
+
+    let out_buf = std.bytes.Bytes.new()
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    let timed_out = false
+    while true {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let rem = deadline_ns - now_ns
+        let n = try {
+            child.read_within(mut out_buf, rem)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .TimedOut {
+                    timed_out = true
+                    break
+                }
+                child.abort()
+                fail pemo_core.PemoError.make(502, "pi_rpc_read_failed", "Pi RPC stdout read error: $kind", true, 500)
+            }
+        }
+        if n == 0 { break }
+    }
+
+    if timed_out {
+        child.abort()
+        fail pemo_core.PemoError.make(504, "pi_rpc_timeout", "Pi RPC subprocess timed out", true, 1000)
+    }
+
+    let exit_out = try { child.close()? } catch {
+        std.sys.IoError { .. } => fail pemo_core.PemoError.make(502, "pi_rpc_exit_error", "Pi RPC subprocess failed to exit cleanly", true, 500)
+    }
+    let exit_ok = match exit_out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    if !exit_ok {
+        fail pemo_core.PemoError.make(502, "pi_rpc_nonzero", "Pi RPC subprocess exited with status ${exit_out.status}: ${exit_out.stderr}", true, 500)
+    }
+
+    let raw_out = std.text.from_utf8_lossy(out_buf.view_of()).trim()
+    let first_line = raw_out.split("\n")[0].trim()
+    let resp = try { std.json.decode<PiRpcResponse>(first_line)? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "pi_rpc_invalid_json", "Pi RPC returned invalid JSON-RPC payload")
+    }
+    if resp.error is .Some(err_obj) {
+        fail pemo_core.PemoError.make(502, "pi_rpc_error", "Pi RPC error (${err_obj.code}): ${err_obj.message}", true, 500)
+    }
+    let .Some(res_obj) = resp.result else {
+        fail pemo_core.PemoError.make(502, "pi_rpc_invalid_json", "Pi RPC response missing result object")
+    }
+    pemo_runner_sdk.LlmCompletion {
+        content: res_obj.content
+        reasoning_content: res_obj.reasoning_content
+        total_tokens: res_obj.total_tokens
+        cost_usd: res_obj.cost_usd
+    }
+}
+
+/// Optional Pi RPC layer implementing `pemo_runner_sdk.LlmSvc` (FR-R-11).
+pub layer PiRpcLlm(cfg: RunnerHttpConfig, pi_cmd: str): pemo_runner_sdk.LlmSvc needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    fn chat(system_prompt: str, user_prompt: str, reasoning_effort: str) -> pemo_runner_sdk.LlmCompletion fails { pemo_core.PemoError } {
+        invoke_pi_rpc(pi_cmd, cfg, system_prompt, user_prompt, reasoning_effort)?
+    }
+}
+
+/// Fetches canonical `trace_id` and `cost_usd` from Orchestrator job context when OTLP is enabled.
+pub fn fetch_runner_trace_meta(otlp_endpoint: str, cfg: RunnerHttpConfig) -> (str, f64) needs { std.sys.Stdio, ServiceHttp } {
+    if otlp_endpoint.trim().is_empty() { return ("", 0.0) }
+    let res = try {
+        let (st, body) = ServiceHttp.call_json(cfg.orchestrator_url, .Get, "/v1/jobs/${cfg.job_id}/context", cfg.job_token, "", "")?
+        if st != 200 {
+            fail pemo_core.PemoError.make(st, "context_fetch_failed", body)
+        }
+        let w = try { std.json.decode<WireJobContext>(body)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_context_json", "invalid context JSON")
+        }
+        (w.trace_id, w.usage.cost_usd)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("pemo-runner: trace metadata fetch skipped (${e.code}): ${e.message}")
+            (cfg.job_id.clone(), 0.0)
+        }
+    }
+    res
+}
+
+/// Best-effort runner OTLP trace emission (`POST {endpoint}/v1/traces`; FR-R-14, NFR-08).
+pub fn emit_runner_otlp_span(
+    otlp_endpoint: str,
+    job_id: str,
+    trace_id: str,
+    recipe: str,
+    status: str,
+    tokens_used: u64,
+    cost_usd: f64,
+    mr_iid: u64,
+    start_ns: u64,
+) -> () needs { std.sys.Clock, std.sys.Stdio, ServiceHttp } {
+    if otlp_endpoint.trim().is_empty() { return () }
+    let base = if otlp_endpoint.ends_with("/") { otlp_endpoint[0..(otlp_endpoint.len() - 1)].clone() } else { otlp_endpoint.clone() }
+    let end_ns = std.sys.Clock.now()
+    let span = pemo_core.OtlpSpan {
+        trace_id: if trace_id.is_empty() { job_id.clone() } else { trace_id.clone() }
+        span_id: pemo_core.make_span_id_hex16("runner:$job_id:$end_ns")
+        name: "pemo.runner.$recipe"
+        start_time_unix_nano: start_ns
+        end_time_unix_nano: if end_ns > start_ns { end_ns } else { start_ns + 1 }
+        status_ok: status == "completed" || status == "noop" || status == "awaiting_review"
+        attributes: [
+            pemo_core.OtlpAttr { key: "pemo.job_id", value: job_id.clone() }
+            pemo_core.OtlpAttr { key: "pemo.recipe", value: recipe.clone() }
+            pemo_core.OtlpAttr { key: "pemo.status", value: status.clone() }
+            pemo_core.OtlpAttr { key: "pemo.tokens", value: "$tokens_used" }
+            pemo_core.OtlpAttr { key: "pemo.cost_usd", value: "$cost_usd" }
+            pemo_core.OtlpAttr { key: "pemo.mr_iid", value: "$mr_iid" }
+        ]
+    }
+    let body = pemo_core.encode_otlp_traces_json("pemo-runner", [span])
+    try {
+        let _ = ServiceHttp.call_json(base, .Post, "/v1/traces", "", "", body)?
+    } catch {
+        e => std.sys.Stdio.eprintln("pemo-runner: OTLP trace export skipped (${e.code}): ${e.message}")
+    }
+}

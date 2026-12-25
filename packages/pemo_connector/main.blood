@@ -90,24 +90,72 @@ pub fn main() -> u8 {
         }
         let llm_model = std.sys.Env.var("PEMO_LLM_MODEL") ?? "pemo-chat"
 
+        let sync_interval_sec = try {
+            std.num.parse_u64((std.sys.Env.var("PEMO_SYNC_INTERVAL_SEC") ?? "0").trim())?
+        } catch {
+            std.Malformed {} => 0u64
+            std.Overflow {} => 0u64
+        }
+        let sync_projects_raw = std.sys.Env.var("PEMO_SYNC_PROJECTS") ?? "101,102"
+        let last_sync_ms: u64 = 0
+
         let upstream_base = if mode == "llm" { llm_url } else { gl_url }
         let cfg = ConnectorServerConfig {
             mode: mode.clone()
-            db_url
+            db_url: db_url.clone()
             internal_secret: secret
-            gitlab_token: gl_tok
+            gitlab_token: gl_tok.clone()
             llm_api_key: llm_key
             llm_model
         }
         let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         try {
-            provide { http.DnsLookup, http.ClientFetch(fetch_cfg), UpstreamHttp.FromBaseUrl(upstream_base), ConnectorApp(cfg) } {
+            provide { http.DnsLookup, http.ClientFetch(fetch_cfg), UpstreamHttp.FromBaseUrl(upstream_base), ConnectorApp(cfg), SyncCheckpoint.Noop } {
                 let listener = http.listen_on(http.ANY_ADDR, port)?
                 defer { std.sys.Net.close(move listener) ?? () }
                 let signals = std.sys.Signals.open([.Int, .Term])?
                 defer { signals.close() ?? () }
-                std.sys.Stdio.eprintln("pemo-connector ($mode) listening on 0.0.0.0:$port -> $upstream_base")
-                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+                std.sys.Stdio.eprintln("pemo-connector ($mode) listening on 0.0.0.0:$port -> $upstream_base sync_interval=${sync_interval_sec}s")
+                let opts = if mode == "gitlab" && sync_interval_sec > 0 {
+                    http.ServeOptions { tick_ms: .Some(1000) }
+                } else {
+                    http.ServeOptions {}
+                }
+                http.serve_on_signals(listener, signals, opts, { now_ms =>
+                    if mode == "gitlab" && sync_interval_sec > 0 && (last_sync_ms == 0 || now_ms >= last_sync_ms + sync_interval_sec * 1000) {
+                        last_sync_ms = now_ms
+                        try {
+                            let items: Vec<SyncFactItem> = []
+                            let cursor_parts: Vec<str> = []
+                            for p_raw in sync_projects_raw.split(",") {
+                                let ps = p_raw.trim()
+                                if ps.is_empty() { continue }
+                                let pid = try { std.num.parse_u64(ps)? } catch {
+                                    std.Malformed {} => continue
+                                    std.Overflow {} => continue
+                                }
+                                let sha = gitlab_get_branch_sha(gl_tok, pid, "main")?
+                                cursor_parts.push("$pid:$sha")
+                                items.push(SyncFactItem {
+                                    entity_key: "$pid"
+                                    version_hash: sha.clone()
+                                    payload_json: "{\"project_id\":$pid,\"default_branch\":\"main\",\"head_sha\":\"$sha\"}"
+                                })
+                            }
+                            if !items.is_empty() {
+                                let conn = connect_pg_conn(db_url)?
+                                defer pg.Conn.close(move conn)
+                                let cur = std.text.join(cursor_parts, ",")
+                                let out = run_atomic_sync(mut conn, "gitlab", 1, "facts.gitlab_repository", cur, items, false)?
+                                let purged = purge_expired_missing_facts(mut conn, "facts.gitlab_repository", 30)?
+                                std.sys.Stdio.eprintln("pemo-connector scheduled sync ok run_id=${out.run_id} new=${out.items_new} changed=${out.items_changed} missing=${out.items_missing} purged=$purged")
+                            }
+                        } catch {
+                            e => std.sys.Stdio.eprintln("pemo-connector scheduled sync warning (${e.code}): ${e.message}")
+                        }
+                    }
+                    .Continue
+                })?
             }
             0
         } catch {

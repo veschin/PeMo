@@ -7,9 +7,14 @@ services:
       POSTGRES_PASSWORD: ${PEMO_PG_PASSWORD:-pemo}
       POSTGRES_DB: pemo
     ports:
-      - "127.0.0.1:${PEMO_PG_HOST_PORT:-15432}:5432"
+      - "127.0.0.1:${PEMO_PG_HOST_PORT:-15433}:5432"
     volumes:
       - ../../docs/contracts/storage.sql:/docker-entrypoint-initdb.d/01-storage.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pemo -d pemo"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
     deploy:
       resources:
         limits:
@@ -18,15 +23,14 @@ services:
           pids: 64
     networks:
       - pemo-internal
+      - pemo-host
 
   mocks:
     image: pemo/mocks:dev
     build:
       context: ../..
       dockerfile: deploy/images/Dockerfile.blood
-      args:
-        TARGET_ENTRY: pemo_mocks.main
-        TARGET_BIN: pemo-mocks
+      target: mocks
     environment:
       PEMO_MOCK_PORT: "8080"
     ports:
@@ -48,23 +52,27 @@ services:
           - mock-trivy
           - mock-svace
           - mock-rag
+      pemo-host: {}
 
   orchestrator:
     image: pemo/orchestrator:dev
     build:
       context: ../..
       dockerfile: deploy/images/Dockerfile.blood
-      args:
-        TARGET_ENTRY: pemo_orchestrator.main
-        TARGET_BIN: pemo-orchestrator
+      target: orchestrator
     environment:
       PEMO_ORCHESTRATOR_PORT: "9000"
       PEMO_DATABASE_URL: postgres://pemo:pemo@postgres:5432/pemo?sslmode=disable
       PEMO_INTERNAL_SECRET: ${PEMO_INTERNAL_SECRET:-pemo-dev-secret}
+      PEMO_EXECUTOR: local
+      PEMO_DASHBOARD_PUBLIC: "${PEMO_DASHBOARD_PUBLIC:-0}"
+      PEMO_RETENTION_INTERVAL_SEC: "3600"
+      PEMO_OTEL_EXPORTER_OTLP_ENDPOINT: ${PEMO_OTEL_EXPORTER_OTLP_ENDPOINT:-}
     ports:
       - "127.0.0.1:${PEMO_ORCH_HOST_PORT:-19000}:9000"
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     read_only: true
     deploy:
       resources:
@@ -74,15 +82,14 @@ services:
           pids: 32
     networks:
       - pemo-internal
+      - pemo-host
 
   connector-gitlab:
     image: pemo/connector:dev
     build:
       context: ../..
       dockerfile: deploy/images/Dockerfile.blood
-      args:
-        TARGET_ENTRY: pemo_connector.main
-        TARGET_BIN: pemo-connector
+      target: connector
     environment:
       PEMO_CONNECTOR_MODE: gitlab
       PEMO_CONNECTOR_PORT: "8080"
@@ -91,8 +98,10 @@ services:
       PEMO_GITLAB_URL: http://mock-gitlab:8080
       PEMO_GITLAB_TOKEN: ${PEMO_GITLAB_TOKEN:-pemo-fixture-token}
     depends_on:
-      - postgres
-      - mocks
+      postgres:
+        condition: service_healthy
+      mocks:
+        condition: service_started
     read_only: true
     deploy:
       resources:
@@ -105,6 +114,10 @@ services:
 
   connector-llm:
     image: pemo/connector:dev
+    build:
+      context: ../..
+      dockerfile: deploy/images/Dockerfile.blood
+      target: connector
     environment:
       PEMO_CONNECTOR_MODE: llm
       PEMO_CONNECTOR_PORT: "8080"
@@ -114,8 +127,10 @@ services:
       PEMO_LLM_MODEL: ${PEMO_LLM_MODEL:-pemo-chat}
       PEMO_LLM_API_KEY: ${PEMO_LLM_API_KEY:-pemo-fixture-token}
     depends_on:
-      - postgres
-      - mocks
+      postgres:
+        condition: service_healthy
+      mocks:
+        condition: service_started
     read_only: true
     deploy:
       resources:
@@ -132,9 +147,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/images/Dockerfile.blood
-      args:
-        TARGET_ENTRY: pemo_runner.main
-        TARGET_BIN: pemo-runner
+      target: runner-llm-docs
     environment:
       PEMO_RUNNER_MODE: ${PEMO_RUNNER_MODE:-run}
       PEMO_JOB_ID: ${PEMO_JOB_ID:-}
@@ -142,12 +155,15 @@ services:
       PEMO_ORCHESTRATOR_URL: http://orchestrator:9000
       PEMO_CONNECTOR_GITLAB_URL: http://connector-gitlab:8080
       PEMO_CONNECTOR_LLM_URL: http://connector-llm:8080
+      PEMO_OTEL_EXPORTER_OTLP_ENDPOINT: ${PEMO_OTEL_EXPORTER_OTLP_ENDPOINT:-}
     read_only: true
     tmpfs:
-      - /workspace:rw,size=64m
+      - /workspace:rw,size=64m,uid=10001,gid=10001
+      - /tmp:rw,size=64m,uid=10001,gid=10001
     networks:
       - pemo-internal
 
 networks:
   pemo-internal:
     internal: true
+  pemo-host: {}

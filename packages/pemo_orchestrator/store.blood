@@ -208,9 +208,10 @@ pub fn create_or_dedupe_job(mut conn: pg.Conn, req: CreateJobReq, secret: str, n
     let auto_merge_str = if req.auto_merge { "true" } else { "false" }
 
     // Attempt atomic insert with dedupe on (recipe, target_key, input_version).
+    // Leave `pod_name = NULL` until K8s executor dispatches a pod (prevents dispatch races & quota skew).
     let inserted = try {
         conn.query(
-            "INSERT INTO core.jobs (job_id, recipe, target_key, target_json, input_version, image, auto_merge, status, budget_json, trace_id, pod_name, deadline_at) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::bool, 'queued', $8::jsonb, $9, $10, NOW() + ($11::bigint * INTERVAL '1 second')) ON CONFLICT (recipe, target_key, input_version) DO NOTHING RETURNING job_id, status, trace_id",
+            "INSERT INTO core.jobs (job_id, recipe, target_key, target_json, input_version, image, auto_merge, status, budget_json, trace_id, pod_name, deadline_at) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::bool, 'queued', $8::jsonb, $9, NULL, NOW() + ($10::bigint * INTERVAL '1 second')) ON CONFLICT (recipe, target_key, input_version) DO NOTHING RETURNING job_id, status, trace_id",
             [
                 pg.Param.text(job_id)
                 pg.Param.text(req.recipe)
@@ -221,7 +222,6 @@ pub fn create_or_dedupe_job(mut conn: pg.Conn, req: CreateJobReq, secret: str, n
                 pg.Param.text(auto_merge_str)
                 pg.Param.text(budget_json)
                 pg.Param.text(trace_id)
-                pg.Param.text(pod_spec.job_name)
                 pg.Param.text(deadline_sec_str)
             ],
             0,
@@ -672,7 +672,7 @@ pub fn fail_job(mut conn: pg.Conn, job_id: str, runner_id: str, error_code: str,
     let retry_s = if retryable { "true" } else { "false" }
     let _ = try {
         conn.exec(
-            "UPDATE core.jobs SET status = $2, lease_owner = NULL, lease_until = NULL, error_code = $3, error_message = $4, retryable = $5::bool, finished_at = CASE WHEN $2 = 'failed' THEN NOW() ELSE NULL END, updated_at = NOW() WHERE job_id = $1",
+            "UPDATE core.jobs SET status = $2, lease_owner = NULL, lease_until = NULL, pod_name = CASE WHEN $2 = 'queued' THEN NULL ELSE pod_name END, error_code = $3, error_message = $4, retryable = $5::bool, finished_at = CASE WHEN $2 = 'failed' THEN NOW() ELSE NULL END, updated_at = NOW() WHERE job_id = $1",
             [pg.Param.text(job_id), pg.Param.text(next_status), pg.Param.text(error_code), pg.Param.text(error_message), pg.Param.text(retry_s)],
             0,
             .None,
@@ -698,13 +698,74 @@ pub fn cancel_job(mut conn: pg.Conn, job_id: str) -> () needs { std.sys.Net, std
 pub fn expire_stale_leases(mut conn: pg.Conn) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
     let n = try {
         conn.exec(
-            "UPDATE core.jobs SET status = CASE WHEN attempt < max_attempts AND NOW() < deadline_at THEN 'queued' ELSE 'failed' END, lease_owner = NULL, lease_until = NULL, error_code = 'lease_expired', retryable = (attempt < max_attempts AND NOW() < deadline_at), updated_at = NOW() WHERE status = 'running' AND lease_until < NOW()",
+            "UPDATE core.jobs SET status = CASE WHEN attempt < max_attempts AND NOW() < deadline_at THEN 'queued' ELSE 'failed' END, lease_owner = NULL, lease_until = NULL, pod_name = CASE WHEN attempt < max_attempts AND NOW() < deadline_at THEN NULL ELSE pod_name END, error_code = 'lease_expired', retryable = (attempt < max_attempts AND NOW() < deadline_at), updated_at = NOW() WHERE status = 'running' AND lease_until < NOW()",
             [],
             0,
             .None,
         )?
     } catch { e => fail pg_err(e) }
     if n > 0 { n.to_u64() } else { 0u64 }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RetentionReport {
+    pub artifacts_deleted: u64 = 0
+    pub jobs_deleted: u64 = 0
+    pub actions_deleted: u64 = 0
+    pub connector_runs_deleted: u64 = 0
+}
+
+/// PostgreSQL TTL retention cleanup (NFR-09, docs/contracts/shared.md):
+/// Deletes expired artifacts (30d), terminal jobs + cascaded steps (90d), actions (90d),
+/// and connector_runs (90d) strictly when `retain_until < NOW()`. Never deletes active jobs.
+pub fn run_pg_ttl_retention(mut conn: pg.Conn) -> RetentionReport needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let a = try {
+        conn.exec("DELETE FROM core.artifacts WHERE retain_until < NOW()", [], 0, .None)?
+    } catch { e => fail pg_err(e) }
+    let j = try {
+        conn.exec(
+            "DELETE FROM core.jobs WHERE retain_until < NOW() AND status NOT IN ('queued', 'running')",
+            [],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    let act = try {
+        conn.exec("DELETE FROM core.actions WHERE retain_until < NOW()", [], 0, .None)?
+    } catch { e => fail pg_err(e) }
+    let runs = try {
+        conn.exec("DELETE FROM core.connector_runs WHERE retain_until < NOW()", [], 0, .None)?
+    } catch { e => fail pg_err(e) }
+    RetentionReport {
+        artifacts_deleted: if a > 0 { a.to_u64() } else { 0u64 }
+        jobs_deleted: if j > 0 { j.to_u64() } else { 0u64 }
+        actions_deleted: if act > 0 { act.to_u64() } else { 0u64 }
+        connector_runs_deleted: if runs > 0 { runs.to_u64() } else { 0u64 }
+    }
+}
+
+pub fn get_job_pod_name(mut conn: pg.Conn, job_id: str) -> str needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let qr = try {
+        conn.query(
+            "SELECT COALESCE(pod_name, '') FROM core.jobs WHERE job_id = $1",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if qr.rows.is_empty() { "" } else { cell_str(qr.rows[0], 0) }
+}
+
+pub fn get_job_trace_id(mut conn: pg.Conn, job_id: str) -> str needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {
+    let qr = try {
+        conn.query(
+            "SELECT trace_id FROM core.jobs WHERE job_id = $1",
+            [pg.Param.text(job_id)],
+            0,
+            .None,
+        )?
+    } catch { e => fail pg_err(e) }
+    if qr.rows.is_empty() { job_id.clone() } else { cell_str(qr.rows[0], 0) }
 }
 
 pub fn get_trace(mut conn: pg.Conn, job_id: str) -> pemo_core.TraceResponse needs { std.sys.Net, std.sys.Poll } fails { pemo_core.PemoError } {

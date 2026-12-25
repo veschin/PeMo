@@ -1,28 +1,113 @@
-# Multi-stage Blood 0.0.22 minimal runtime image (Linux x86-64 / arm64).
-FROM debian:bookworm-slim AS builder
+# Multi-stage Blood 0.0.22 minimal Linux runtime images (arm64 / amd64):
+# - 4 services: mocks, orchestrator, connector, runner-llm-docs
+# - 6 language runners: runner-python, runner-java, runner-js-ts, runner-rust, runner-go, runner-ruby
+# Uses Ubuntu 24.04 (Clang 18 + OpenJDK 21 + unified glibc 2.39 across all 10 images).
+
+FROM ubuntu:24.04 AS builder
 ARG BLOOD_VERSION=0.0.22
-ARG TARGETARCH=amd64
-ARG TARGET_ENTRY=pemo_mocks.main
-ARG TARGET_BIN=pemo-mocks
+ARG TARGETARCH=arm64
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates clang curl tar git && rm -rf /var/lib/apt/lists/*
+    ca-certificates clang lld curl tar git && rm -rf /var/lib/apt/lists/*
 
 RUN ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x86_64") && \
-    curl -sLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz" && \
+    curl -fsSL -o "/tmp/blood.tar.gz" \
+      "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz" && \
     mkdir -p /opt/blood && \
-    tar -xzf "blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz" -C /opt/blood && \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood && \
+    rm -f /tmp/blood.tar.gz && \
     ln -s /opt/blood/blood /usr/local/bin/blood
 
 WORKDIR /src
 COPY workspace.blood package.lock* ./
 COPY packages ./packages
-RUN blood pkg fetch && blood build "${TARGET_ENTRY}" --release -o "/out/${TARGET_BIN}"
+RUN mkdir -p /out && \
+    blood pkg fetch && \
+    blood build pemo_mocks.main --release -o /out/pemo-mocks && \
+    blood build pemo_orchestrator.main --release -o /out/pemo-orchestrator && \
+    blood build pemo_connector.main --release -o /out/pemo-connector && \
+    blood build pemo_runner.main --release -o /out/pemo-runner
 
-FROM debian:bookworm-slim
-ARG TARGET_BIN=pemo-mocks
-RUN useradd -r -u 10001 pemo && mkdir -p /workspace && chown 10001:10001 /workspace
-COPY --from=builder "/out/${TARGET_BIN}" /usr/local/bin/pemo-service
-USER 10001:10001
+# Base minimal runtime (non-root uid 10001, ca-certificates, writable /workspace mount point).
+FROM ubuntu:24.04 AS runtime-base
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    (id -u 10001 >/dev/null 2>&1 || useradd -r -u 10001 pemo) && \
+    mkdir -p /workspace && chown 10001:10001 /workspace
+ENV TMPDIR=/workspace
 WORKDIR /workspace
+
+# --- 4 core service images ---
+
+FROM runtime-base AS mocks
+COPY --from=builder /out/pemo-mocks /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM runtime-base AS orchestrator
+COPY --from=builder /out/pemo-orchestrator /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM runtime-base AS connector
+COPY --from=builder /out/pemo-connector /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM runtime-base AS runner-llm-docs
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+# --- 6 dedicated language runner images (TZ §12 FR-BL-02) ---
+
+FROM runtime-base AS runner-python
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pytest && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM runtime-base AS runner-java
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openjdk-21-jdk-headless && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM runtime-base AS runner-js-ts
+ARG TARGETARCH=arm64
+ARG NODE_VERSION=22.21.1
+RUN apt-get update && apt-get install -y --no-install-recommends python3 curl xz-utils && \
+    NARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x64") && \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NARCH}.tar.xz" | \
+      tar -xJ -C /usr/local --strip-components=1 && \
+    apt-get purge -y --auto-remove curl xz-utils && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM runtime-base AS runner-rust
+RUN apt-get update && apt-get install -y --no-install-recommends python3 rustc && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM runtime-base AS runner-go
+RUN apt-get update && apt-get install -y --no-install-recommends python3 golang-go && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/pemo-service"]
+
+FROM runtime-base AS runner-ruby
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ruby && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/pemo-runner /usr/local/bin/pemo-service
+USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/pemo-service"]

@@ -1,5 +1,6 @@
 # PeMo Blood Kubernetes topology: namespaces, quotas, mocks (port 8080),
-# virtualized RuntimeClass, NetworkPolicy, and isolated 1-container runner Job template.
+# least-privilege Orchestrator RBAC, virtualized RuntimeClass, NetworkPolicy,
+# and isolated 1-container runner Jobs (automountServiceAccountToken: false).
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -9,6 +10,39 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: pemo-mocks
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pemo-orchestrator
+  namespace: pemo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pemo-orchestrator-jobs
+  namespace: pemo
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pemo-orchestrator-jobs
+  namespace: pemo
+subjects:
+  - kind: ServiceAccount
+    name: pemo-orchestrator
+    namespace: pemo
+roleRef:
+  kind: Role
+  name: pemo-orchestrator-jobs
+  apiGroup: rbac.authorization.k8s.io
 ---
 apiVersion: v1
 kind: ResourceQuota
@@ -36,7 +70,7 @@ spec:
         memory: 64Mi
       default:
         cpu: 500m
-        memory: 256Mi
+        memory: 384Mi
 ---
 apiVersion: node.k8s.io/v1
 kind: RuntimeClass
@@ -63,6 +97,9 @@ spec:
       containers:
         - name: mocks
           image: pemo/mocks:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: PEMO_MOCK_PORT, value: "8080" }
           ports:
             - containerPort: 8080
           securityContext:
@@ -157,10 +194,24 @@ spec:
       containers:
         - name: postgres
           image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: POSTGRES_USER, value: pemo }
+            - { name: POSTGRES_PASSWORD, value: pemo }
+            - { name: POSTGRES_DB, value: pemo }
           ports: [{ containerPort: 5432 }]
+          volumeMounts:
+            - name: storage-sql
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
           resources:
             requests: { cpu: 250m, memory: 256Mi }
             limits: { cpu: "1", memory: 1Gi }
+      volumes:
+        - name: storage-sql
+          configMap:
+            name: pemo-storage-sql
+            optional: true
 ---
 apiVersion: v1
 kind: Service
@@ -184,10 +235,22 @@ spec:
     metadata:
       labels: { app: orchestrator }
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: pemo-orchestrator
+      automountServiceAccountToken: true
       containers:
         - name: orchestrator
           image: pemo/orchestrator:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: PEMO_ORCHESTRATOR_PORT, value: "9000" }
+            - { name: PEMO_DATABASE_URL, value: "postgres://pemo:pemo@postgres:5432/pemo?sslmode=disable" }
+            - { name: PEMO_INTERNAL_SECRET, value: "pemo-dev-secret" }
+            - { name: PEMO_EXECUTOR, value: "k8s" }
+            - { name: PEMO_K8S_NAMESPACE, value: "pemo" }
+            - { name: PEMO_RUNNER_ORCHESTRATOR_URL, value: "http://orchestrator:9000" }
+            - { name: PEMO_RUNNER_CONNECTOR_GITLAB_URL, value: "http://connector-gitlab:8080" }
+            - { name: PEMO_RUNNER_CONNECTOR_LLM_URL, value: "http://connector-llm:8080" }
+            - { name: PEMO_DASHBOARD_PUBLIC, value: "0" }
           ports: [{ containerPort: 9000 }]
           securityContext:
             runAsNonRoot: true
@@ -223,10 +286,14 @@ spec:
       containers:
         - name: connector-gitlab
           image: pemo/connector:dev
+          imagePullPolicy: IfNotPresent
           env:
             - { name: PEMO_CONNECTOR_MODE, value: gitlab }
             - { name: PEMO_CONNECTOR_PORT, value: "8080" }
-            - { name: PEMO_GITLAB_URL, value: http://mock-gitlab.pemo-mocks.svc.cluster.local:8080 }
+            - { name: PEMO_DATABASE_URL, value: "postgres://pemo:pemo@postgres:5432/pemo?sslmode=disable" }
+            - { name: PEMO_INTERNAL_SECRET, value: "pemo-dev-secret" }
+            - { name: PEMO_GITLAB_URL, value: "http://mock-gitlab.pemo-mocks.svc.cluster.local:8080" }
+            - { name: PEMO_GITLAB_TOKEN, value: "pemo-fixture-token" }
           ports: [{ containerPort: 8080 }]
           securityContext:
             runAsNonRoot: true
@@ -262,10 +329,15 @@ spec:
       containers:
         - name: connector-llm
           image: pemo/connector:dev
+          imagePullPolicy: IfNotPresent
           env:
             - { name: PEMO_CONNECTOR_MODE, value: llm }
             - { name: PEMO_CONNECTOR_PORT, value: "8080" }
-            - { name: PEMO_LLM_BASE_URL, value: http://mock-llm.pemo-mocks.svc.cluster.local:8080 }
+            - { name: PEMO_DATABASE_URL, value: "postgres://pemo:pemo@postgres:5432/pemo?sslmode=disable" }
+            - { name: PEMO_INTERNAL_SECRET, value: "pemo-dev-secret" }
+            - { name: PEMO_LLM_BASE_URL, value: "http://mock-llm.pemo-mocks.svc.cluster.local:8080/v1" }
+            - { name: PEMO_LLM_MODEL, value: "pemo-chat" }
+            - { name: PEMO_LLM_API_KEY, value: "pemo-fixture-token" }
           ports: [{ containerPort: 8080 }]
           securityContext:
             runAsNonRoot: true
@@ -345,6 +417,7 @@ spec:
           containers:
             - name: trigger
               image: pemo/runner-llm-docs:dev
+              imagePullPolicy: IfNotPresent
               args: ["--mode=trigger"]
               env:
                 - name: PEMO_ORCHESTRATOR_URL

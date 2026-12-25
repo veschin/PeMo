@@ -395,21 +395,34 @@ pub layer WorkspaceVerify: pemo_runner_sdk.VerifySvc needs { std.sys.Env, std.sy
 }
 
 /// Executes a claimed job over strict HTTP APIs through the isolated `caps: []` recipe.
+/// When `PEMO_PI_CMD` is configured, routes LLM calls through optional Pi RPC subprocess (FR-R-11).
 pub fn run_llm_docs_job_http(
     cfg: RunnerHttpConfig,
     since_version: str = "",
-) -> pemo_recipe_llm_docs.LlmDocsRunSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ServiceHttp } fails { pemo_core.PemoError } {
+) -> pemo_recipe_llm_docs.LlmDocsRunSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ServiceHttp } fails { pemo_core.PemoError } {
     let (cl_st, cl_body) = ServiceHttp.call_json(cfg.orchestrator_url, .Post, "/v1/jobs/${cfg.job_id}/claim", cfg.job_token, "", "{\"runner_id\":\"${cfg.runner_id}\"}")?
     if cl_st != 200 { fail decode_pemo_error(cl_st, cl_body) }
 
+    let pi_cmd = (std.sys.Env.var("PEMO_PI_CMD") ?? "").trim()
     try {
-        provide {
-            HttpOrchestrator(cfg),
-            HttpGitLab(cfg),
-            HttpLlm(cfg),
-            WorkspaceVerify,
-        } {
-            pemo_recipe_llm_docs.execute(pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, since_version)?
+        if !pi_cmd.is_empty() {
+            provide {
+                HttpOrchestrator(cfg),
+                HttpGitLab(cfg),
+                PiRpcLlm(cfg, pi_cmd),
+                WorkspaceVerify,
+            } {
+                pemo_recipe_llm_docs.execute(pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, since_version)?
+            }
+        } else {
+            provide {
+                HttpOrchestrator(cfg),
+                HttpGitLab(cfg),
+                HttpLlm(cfg),
+                WorkspaceVerify,
+            } {
+                pemo_recipe_llm_docs.execute(pemo_recipe_llm_docs.DEFAULT_SOURCE_PATHS, pemo_recipe_llm_docs.DEFAULT_OUTPUT_PATHS, since_version)?
+            }
         }
     } catch {
         err => {

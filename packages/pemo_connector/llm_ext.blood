@@ -1,0 +1,370 @@
+namespace pemo_connector
+
+// Extended LLM proxy features (FR-L-02): streaming SSE, tool-calling, image input, structured output.
+
+pub const MAX_IMAGE_URL_BYTES: u64 = 4_194_304
+
+@derive(std.Json, Eq, Show)
+pub struct LlmToolSpec {
+    pub name: str
+    pub description: str = ""
+    pub parameters_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LlmToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LlmImageInput {
+    pub url: str
+    pub detail: str = "auto"
+}
+
+pub const MAX_TOOL_CALL_INDEX: u64 = 64
+
+/// Validates tool definitions before serializing into upstream LLM request (FR-L-02).
+/// Rejects empty tool names and malformed or trailing-token `parameters_json` to prevent JSON injection.
+pub fn validate_llm_tools(tools: Vec<LlmToolSpec>) -> () fails { pemo_core.PemoError } {
+    for t in tools {
+        if t.name.trim().is_empty() {
+            fail pemo_core.PemoError.make(400, "invalid_tool_spec", "tool name must not be empty")
+        }
+        let params = if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json.trim() }
+        let pbytes = std.bytes.of_str(params)
+        let cur = std.json.Cursor.new(pbytes.view_of())
+        let kind = try { cur.kind()? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(400, "invalid_tool_spec", "tool parameters_json is not valid JSON")
+        }
+        if kind != .Object {
+            fail pemo_core.PemoError.make(400, "invalid_tool_spec", "tool parameters_json must be a JSON object")
+        }
+        try { cur.skip_value()? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(400, "invalid_tool_spec", "malformed JSON object in tool parameters_json")
+        }
+        if !cur.at_end() {
+            fail pemo_core.PemoError.make(400, "invalid_tool_spec", "trailing tokens in tool parameters_json")
+        }
+    }
+}
+
+/// Validates multimodal image inputs before forwarding upstream (FR-L-02).
+pub fn validate_llm_images(images: Vec<LlmImageInput>) -> () fails { pemo_core.PemoError } {
+    let total_bytes: u64 = 0
+    for img in images {
+        let u = img.url.trim()
+        if u.is_empty() {
+            fail pemo_core.PemoError.make(400, "invalid_image_input", "image url must not be empty")
+        }
+        let ok_scheme = u.starts_with("https://") || u.starts_with("http://") || u.starts_with("data:image/")
+        if !ok_scheme {
+            fail pemo_core.PemoError.make(400, "invalid_image_input", "image url must use https://, http://, or data:image/")
+        }
+        total_bytes += u.len()
+        if total_bytes > MAX_IMAGE_URL_BYTES {
+            fail pemo_core.PemoError.make(422, "image_input_too_large", "image inputs exceed 4 MiB limit")
+        }
+    }
+}
+
+/// Builds an OpenAI-compatible `/chat/completions` JSON request body supporting
+/// text, multimodal image parts, tool definitions, tool_choice, streaming, and structured output.
+pub fn build_llm_chat_request_json(
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    reasoning_effort: str,
+    stream: bool,
+    tools: Vec<LlmToolSpec>,
+    tool_choice: str,
+    images: Vec<LlmImageInput>,
+    response_format: str,
+) -> str {
+    let user_content = if images.is_empty() {
+        std.json.encode(user_prompt)
+    } else {
+        let parts: Vec<str> = ["{\"type\":\"text\",\"text\":${std.json.encode(user_prompt)}}"]
+        for img in images {
+            let det = if img.detail.trim().is_empty() { "auto" } else { img.detail.trim() }
+            parts.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode(img.url.trim())},\"detail\":${std.json.encode(det)}}}")
+        }
+        "[${std.text.join(parts, ",")}]"
+    }
+
+    let fields: Vec<str> = [
+        "\"model\":${std.json.encode(model)}"
+        "\"messages\":[{\"role\":\"system\",\"content\":${std.json.encode(system_prompt)}},{\"role\":\"user\",\"content\":$user_content}]"
+    ]
+    if !reasoning_effort.trim().is_empty() {
+        fields.push("\"chat_template_kwargs\":{\"reasoning_effort\":${std.json.encode(reasoning_effort)}}")
+    }
+    if stream {
+        fields.push("\"stream\":true")
+        fields.push("\"stream_options\":{\"include_usage\":true}")
+    }
+    if !tools.is_empty() {
+        let t_items: Vec<str> = []
+        for t in tools {
+            let params = if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json.trim() }
+            t_items.push("{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"parameters\":$params}}")
+        }
+        fields.push("\"tools\":[${std.text.join(t_items, ",")}]")
+        if !tool_choice.trim().is_empty() {
+            fields.push("\"tool_choice\":${std.json.encode(tool_choice.trim())}")
+        }
+    }
+    if response_format == "json_object" {
+        fields.push("\"response_format\":{\"type\":\"json_object\"}")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn cursor_opt_str_nonnull(c: std.json.Cursor, key: str) -> str {
+    let opt: Option<str> = try {
+        match c.opt_field(key)? {
+            .Some(fc) => match fc.kind()? {
+                .Str => .Some(fc.as_str()?)
+                _ => .None
+            }
+            .None => .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    opt ?? ""
+}
+
+priv fn extract_tool_calls_from_cursor(msg_cur: std.json.Cursor, mut acc: Vec<LlmToolCall>) -> () fails { pemo_core.PemoError } {
+    let tc_opt = try { msg_cur.opt_field("tool_calls")? } catch { std.json.Bad { .. } => .None }
+    let .Some(tc_arr) = tc_opt else { return () }
+    while true {
+        let elem_opt = try { tc_arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(tc) = elem_opt else { break }
+        let idx = try { tc.u64_or("index", acc.len())? } catch { std.json.Bad { .. } => acc.len() }
+        if idx >= MAX_TOOL_CALL_INDEX {
+            fail pemo_core.PemoError.make(502, "llm_response_invalid", "LLM tool_calls index exceeds bound ($MAX_TOOL_CALL_INDEX)")
+        }
+        let id = cursor_opt_str_nonnull(tc, "id")
+        let fn_opt = try { tc.opt_field("function")? } catch { std.json.Bad { .. } => .None }
+        let fn_name = match fn_opt {
+            .Some(fc) => cursor_opt_str_nonnull(fc, "name")
+            .None => ""
+        }
+        let fn_args = match fn_opt {
+            .Some(fc) => cursor_opt_str_nonnull(fc, "arguments")
+            .None => ""
+        }
+
+        while acc.len() <= idx {
+            acc.push(LlmToolCall { id: "", name: "", arguments: "" })
+        }
+        if !id.is_empty() { acc[idx].id = id }
+        if !fn_name.is_empty() { acc[idx].name.push(fn_name) }
+        if !fn_args.is_empty() { acc[idx].arguments.push(fn_args) }
+    }
+}
+
+/// Parses an OpenAI SSE (`text/event-stream`) response into accumulated text, reasoning, tool_calls, and usage.
+/// Requires an explicit `data: [DONE]` terminator so truncated streams are rejected.
+pub fn parse_openai_sse(raw_sse: str, api_key: str) -> (str, str, Vec<LlmToolCall>, u64, u64, u64) fails { pemo_core.PemoError } {
+    let content = ""
+    let reasoning = ""
+    let tool_calls: Vec<LlmToolCall> = []
+    let prompt_toks: u64 = 0
+    let comp_toks: u64 = 0
+    let total_toks: u64 = 0
+    let saw_done = false
+    let saw_chunk = false
+
+    for raw_line in raw_sse.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with(":") { continue }
+        if !line.starts_with("data:") { continue }
+        let data = line[5..line.len()].trim()
+        if data == "[DONE]" {
+            saw_done = true
+            break
+        }
+        let dbytes = std.bytes.of_str(data)
+        let root = std.json.Cursor.new(dbytes.view_of())
+        let kind = try { root.kind()? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_stream_invalid", "malformed SSE JSON chunk")
+        }
+        if kind != .Object {
+            fail pemo_core.PemoError.make(502, "llm_stream_invalid", "SSE chunk is not a JSON object")
+        }
+        // Handle mid-stream provider error envelope cleanly (ignoring `"error": null`).
+        let err_opt = try { root.opt_field("error")? } catch { std.json.Bad { .. } => .None }
+        if err_opt is .Some(err_cur) {
+            let ek = try { err_cur.kind()? } catch { std.json.Bad { .. } => .Object }
+            if ek != .Null {
+                fail pemo_core.PemoError.make(502, "llm_provider_error", pemo_core.redact_secret(data, api_key), true, 1000)
+            }
+        }
+        saw_chunk = true
+
+        let choices_opt = try { root.opt_field("choices")? } catch { std.json.Bad { .. } => .None }
+        if choices_opt is .Some(ch_arr_in) {
+            let ch_arr = ch_arr_in
+            let first_opt = try { ch_arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+            if first_opt is .Some(ch0) {
+                let delta_opt = try { ch0.opt_field("delta")? } catch { std.json.Bad { .. } => .None }
+                if delta_opt is .Some(delta) {
+                    content.push(cursor_opt_str_nonnull(delta, "content"))
+                    reasoning.push(cursor_opt_str_nonnull(delta, "reasoning_content"))
+                    extract_tool_calls_from_cursor(delta, mut tool_calls)?
+                }
+            }
+        }
+        let usage_opt = try { root.opt_field("usage")? } catch { std.json.Bad { .. } => .None }
+        if usage_opt is .Some(u) {
+            prompt_toks = try { u.u64_or("prompt_tokens", prompt_toks)? } catch { std.json.Bad { .. } => prompt_toks }
+            comp_toks = try { u.u64_or("completion_tokens", comp_toks)? } catch { std.json.Bad { .. } => comp_toks }
+            total_toks = try { u.u64_or("total_tokens", total_toks)? } catch { std.json.Bad { .. } => total_toks }
+        }
+    }
+
+    if !saw_chunk || !saw_done {
+        fail pemo_core.PemoError.make(502, "llm_stream_invalid", "incomplete or truncated SSE stream (missing [DONE])")
+    }
+    if total_toks == 0 {
+        total_toks = prompt_toks + comp_toks
+        if total_toks == 0 {
+            total_toks = ((content.len() + reasoning.len()) / 4) + 1
+        }
+    }
+    (content, reasoning, tool_calls, prompt_toks, comp_toks, total_toks)
+}
+
+/// Parses standard non-streaming OpenAI `/chat/completions` JSON (handling text, reasoning, and tool_calls).
+pub fn parse_openai_chat_json(resp_body: str) -> (str, str, Vec<LlmToolCall>, u64, u64, u64) fails { pemo_core.PemoError } {
+    let bs = std.bytes.of_str(resp_body)
+    let root = std.json.Cursor.new(bs.view_of())
+    let choices_opt = try { root.opt_field("choices")? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "malformed LLM completion JSON")
+    }
+    let .Some(ch_arr) = choices_opt else {
+        fail pemo_core.PemoError.make(502, "llm_response_invalid", "LLM response missing choices")
+    }
+    let first_opt = try { ch_arr.next_elem()? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "invalid choices array")
+    }
+    let .Some(ch0) = first_opt else {
+        fail pemo_core.PemoError.make(502, "llm_response_invalid", "LLM returned empty choices")
+    }
+    let msg_opt = try { ch0.opt_field("message")? } catch {
+        std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "llm_response_invalid", "choice missing message")
+    }
+    let .Some(msg) = msg_opt else {
+        fail pemo_core.PemoError.make(502, "llm_response_invalid", "choice missing message object")
+    }
+    let content = cursor_opt_str_nonnull(msg, "content")
+    let reasoning = cursor_opt_str_nonnull(msg, "reasoning_content")
+    let tool_calls: Vec<LlmToolCall> = []
+    extract_tool_calls_from_cursor(msg, mut tool_calls)?
+
+    let prompt_toks: u64 = 0
+    let comp_toks: u64 = 0
+    let total_toks: u64 = 0
+    let usage_opt = try { root.opt_field("usage")? } catch { std.json.Bad { .. } => .None }
+    if usage_opt is .Some(u) {
+        prompt_toks = try { u.u64_or("prompt_tokens", 0)? } catch { std.json.Bad { .. } => 0 }
+        comp_toks = try { u.u64_or("completion_tokens", 0)? } catch { std.json.Bad { .. } => 0 }
+        total_toks = try { u.u64_or("total_tokens", prompt_toks + comp_toks)? } catch { std.json.Bad { .. } => prompt_toks + comp_toks }
+    }
+    (content, reasoning, tool_calls, prompt_toks, comp_toks, total_toks)
+}
+
+/// Encodes a validated `LlmResult` back into SSE `text/event-stream` for streaming callers.
+pub fn encode_llm_result_as_sse(res: LlmResult) -> str {
+    let delta_fields: Vec<str> = ["\"role\":\"assistant\""]
+    if !res.reasoning_content.is_empty() {
+        delta_fields.push("\"reasoning_content\":${std.json.encode(res.reasoning_content)}")
+    }
+    if !res.content.is_empty() {
+        delta_fields.push("\"content\":${std.json.encode(res.content)}")
+    }
+    if !res.tool_calls.is_empty() {
+        let tcs: Vec<str> = []
+        for i in 0..res.tool_calls.len() {
+            let tc = res.tool_calls[i]
+            tcs.push("{\"index\":$i,\"id\":${std.json.encode(tc.id)},\"type\":\"function\",\"function\":{\"name\":${std.json.encode(tc.name)},\"arguments\":${std.json.encode(tc.arguments)}}}")
+        }
+        delta_fields.push("\"tool_calls\":[${std.text.join(tcs, ",")}]")
+    }
+    "data: {\"choices\":[{\"index\":0,\"delta\":{${std.text.join(delta_fields, ",")}}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":${res.prompt_tokens},\"completion_tokens\":${res.completion_tokens},\"total_tokens\":${res.total_tokens}}}\n\ndata: [DONE]\n\n"
+}
+
+/// Extended LLM Proxy connector (FR-L-01..FR-L-04): streaming SSE, tools, image input, reasoning, structured output.
+pub fn llm_chat_completions_ext(
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    reasoning_effort: str,
+    budget: pemo_core.Budget,
+    used_tokens: u64,
+    used_cost: f64,
+    stream: bool = false,
+    tools: Vec<LlmToolSpec> = [],
+    tool_choice: str = "",
+    images: Vec<LlmImageInput> = [],
+    response_format: str = "",
+) -> LlmResult needs { UpstreamHttp } fails { pemo_core.PemoError } {
+    if api_key.trim().is_empty() {
+        fail pemo_core.PemoError.make(401, "provider_auth_missing", "LLM provider API key is missing")
+    }
+    if reasoning_effort == "medium" {
+        fail pemo_core.PemoError.make(400, "invalid_reasoning_effort", "reasoning_effort must be one of low, high, xhigh, off")
+    }
+    if used_tokens >= budget.max_tokens || used_cost >= budget.max_cost_usd {
+        fail pemo_core.PemoError.make(422, "budget_exceeded", "job LLM budget already exhausted")
+    }
+    validate_llm_images(images)?
+    validate_llm_tools(tools)?
+
+    let req_body = build_llm_chat_request_json(
+        model,
+        system_prompt,
+        user_prompt,
+        reasoning_effort,
+        stream,
+        tools,
+        tool_choice,
+        images,
+        response_format,
+    )
+    let (st, resp_body) = try {
+        send_with_backoff("mock-llm", .Post, "/chat/completions", api_key, "", req_body, 1)?
+    } catch {
+        pemo_core.PemoError { status, code, message, retryable, retry_after_ms } =>
+            fail pemo_core.PemoError { status, code, message: pemo_core.redact_secret(message, api_key), retryable, retry_after_ms }
+    }
+    if st != 200 {
+        fail pemo_core.PemoError.make(st, "llm_provider_error", pemo_core.redact_secret(resp_body, api_key), st == 429 || st >= 500, 1000)
+    }
+    let trimmed_resp = resp_body.trim()
+    let is_sse = stream && (trimmed_resp.starts_with("data:") || trimmed_resp.starts_with(":") || trimmed_resp.starts_with("event:"))
+    let (content, reasoning_content, tool_calls, prompt_tokens, completion_tokens, total_tokens) = if is_sse {
+        parse_openai_sse(resp_body, api_key)?
+    } else {
+        parse_openai_chat_json(resp_body)?
+    }
+    let cost = total_tokens.to_f64() * 0.00001
+    if used_tokens + total_tokens > budget.max_tokens || used_cost + cost > budget.max_cost_usd {
+        fail pemo_core.PemoError.make(422, "budget_exceeded", "LLM response exceeded job token/cost budget")
+    }
+    LlmResult {
+        content
+        reasoning_content
+        prompt_tokens
+        completion_tokens
+        total_tokens
+        cost_usd: cost
+        tool_calls
+        streamed: is_sse
+    }
+}

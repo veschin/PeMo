@@ -1,0 +1,167 @@
+namespace pemo_orchestrator
+
+// Background scheduler & Git-native trigger service (FR-O-01, FR-RW-01, Task 17.1).
+
+@derive(Eq, Show)
+pub struct SchedulerConfig {
+    pub enabled: bool = false
+    pub interval_sec: u64 = 0
+    pub repos_spec: str = ""
+    pub connector_gitlab_url: str = "http://connector-gitlab:8080"
+    pub source_paths: str = "src/**,cmd/**,scripts/**,README.md"
+    pub output_paths: str = "docs/llm/**"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SchedulerTickReport {
+    pub triggered: u64 = 0
+    pub deduped: u64 = 0
+    pub failed: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+struct SchedSourceVersionReq {
+    project_id: u64
+    r#ref: str
+    paths: str
+    exclude: str
+}
+
+/// Abstract connector HTTP client for the orchestrator scheduler (live HTTP or test double).
+pub service SchedulerGitLabHttp {
+    fn get_source_version(connector_url: str, control_token: str, project_id: u64, paths: str, exclude: str) -> pemo_core.SourceVersionResponse fails { pemo_core.PemoError }
+}
+
+pub layer SchedulerGitLabHttp.Live: SchedulerGitLabHttp needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn get_source_version(connector_url: str, control_token: str, project_id: u64, paths: str, exclude: str) -> pemo_core.SourceVersionResponse fails { pemo_core.PemoError } {
+        let base = if connector_url.ends_with("/") { connector_url[0..(connector_url.len() - 1)].clone() } else { connector_url.clone() }
+        let is_http = base.starts_with("http://")
+        let fetch_cfg = http.ClientFetchConfig { allow_http: is_http, allow_private_ips: true }
+        let body = std.json.encode(SchedSourceVersionReq {
+            project_id
+            r#ref: "main"
+            paths: paths.clone()
+            exclude: exclude.clone()
+        })
+        let req = http.ClientRequest.new(.Post, "$base/v1/op/get_source_version").with_json_body(body)
+        let req = try { req.with_header("Authorization", "Bearer $control_token")? } catch {
+            _ => fail pemo_core.PemoError.make(500, "invalid_header", "invalid scheduler auth header")
+        }
+        let resp = try {
+            provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                http.Client.execute(req)?
+            }
+        } catch {
+            e => fail pemo_core.PemoError.make(503, "connector_unreachable", "scheduler connector call failed: $e", true, 1000)
+        }
+        let txt = std.text.from_utf8_lossy(resp.body.view_of())
+        if resp.status != 200 {
+            fail pemo_core.PemoError.make(resp.status, "connector_error", txt, resp.status >= 500 || resp.status == 429, 1000)
+        }
+        try { std.json.decode<pemo_core.SourceVersionResponse>(txt)? } catch {
+            std.json.Bad { .. } => fail pemo_core.PemoError.make(502, "bad_connector_response", "invalid source_version JSON")
+        }
+    }
+}
+
+/// Validates scheduler configuration before executing any scheduled trigger (Task 17.1 bad path).
+pub fn validate_scheduler_config(cfg: SchedulerConfig) -> Vec<pemo_core.BatchRepoSpec> fails { pemo_core.PemoError } {
+    if !cfg.enabled {
+        return []
+    }
+    if cfg.interval_sec == 0 || cfg.interval_sec > 86400 {
+        fail pemo_core.PemoError.make(400, "invalid_schedule", "schedule interval_sec must be between 1 and 86400")
+    }
+    if cfg.connector_gitlab_url.trim().is_empty() {
+        fail pemo_core.PemoError.make(400, "invalid_schedule", "connector_gitlab_url is required for scheduler")
+    }
+    let repos = pemo_core.parse_batch_repos(cfg.repos_spec)?
+    for r in repos {
+        if !pemo_core.is_supported_language(r.language) {
+            fail pemo_core.PemoError.make(400, "invalid_schedule", "unsupported language in schedule: ${r.language}")
+        }
+    }
+    repos
+}
+
+/// Executes one idempotent scheduler tick: queries Git-native `source_version` (0 `get_file` calls)
+/// and creates or deduplicates jobs per `(recipe, target_key, input_version)` (FR-O-01, NFR-RW-01).
+pub fn run_scheduler_tick(
+    mut conn: pg.Conn,
+    cfg: SchedulerConfig,
+    internal_secret: str,
+    now_sec: i64,
+) -> SchedulerTickReport needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, SchedulerGitLabHttp } fails { pemo_core.PemoError } {
+    let repos = validate_scheduler_config(cfg)?
+    let rep = SchedulerTickReport {}
+    if repos.is_empty() { return rep }
+
+    let ctrl_tok = pemo_core.sign_job_token(
+        pemo_core.JobClaims {
+            iss: pemo_core.ISSUER
+            sub: "orchestrator-control"
+            job_id: "scheduler"
+            recipe: "control"
+            target: pemo_core.TargetSpec { key: "scheduler", project_id: 0, service: "scheduler", language: "python" }
+            exp: now_sec + 300
+        },
+        internal_secret,
+    )?
+
+    for r in repos {
+        let ok = try {
+            let sv = SchedulerGitLabHttp.get_source_version(
+                cfg.connector_gitlab_url,
+                ctrl_tok,
+                r.project_id,
+                cfg.source_paths,
+                cfg.output_paths,
+            )?
+            let recipe = pemo_core.language_recipe_name(r.language)?
+            let image = pemo_core.language_runner_image(r.language)?
+            let created = create_or_dedupe_job(
+                mut conn,
+                CreateJobReq {
+                    recipe
+                    target: pemo_core.TargetSpec {
+                        key: "${r.project_id}"
+                        project_id: r.project_id
+                        service: r.service.clone()
+                        language: r.language.clone()
+                    }
+                    input_version: sv.source_version
+                    image
+                    auto_merge: true
+                },
+                internal_secret,
+                now_sec,
+            )?
+            if created.deduped { rep.deduped += 1 } else { rep.triggered += 1 }
+            true
+        } catch {
+            pemo_core.PemoError { code, message, .. } => {
+                std.sys.Stdio.eprintln("pemo-orchestrator: scheduler repo ${r.service} failed ($code): $message")
+                rep.failed += 1
+                false
+            }
+        }
+        let _ = ok
+    }
+    rep
+}
+
+pub fn load_scheduler_config() -> SchedulerConfig needs { std.sys.Env } {
+    let repos_spec = std.sys.Env.var("PEMO_SCHEDULE_REPOS") ?? ""
+    let interval_str = std.sys.Env.var("PEMO_SCHEDULE_INTERVAL_SEC") ?? "0"
+    let interval_sec = try { std.num.parse_u64(interval_str)? } catch {
+        std.Malformed {} => 0u64
+        std.Overflow {} => 0u64
+    }
+    let enabled = interval_sec > 0 && !repos_spec.trim().is_empty()
+    SchedulerConfig {
+        enabled
+        interval_sec
+        repos_spec
+        connector_gitlab_url: std.sys.Env.var("PEMO_CONNECTOR_GITLAB_URL") ?? "http://connector-gitlab:8080"
+    }
+}
